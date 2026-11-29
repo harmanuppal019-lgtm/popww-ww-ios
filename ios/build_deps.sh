@@ -29,9 +29,12 @@ if [ ! -f "$OUT/wgpu/lib/libwgpu_native.a" ]; then
     ( cd "$SRC/wgpu-native" && \
       IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS make lib-native-release TARGET=aarch64-apple-ios )
     cp "$SRC/wgpu-native/target/aarch64-apple-ios/release/libwgpu_native.a" "$OUT/wgpu/lib/"
-    cp "$SRC/wgpu-native/wgpu-native.h" "$OUT/wgpu/include/" 2>/dev/null || true
-    cp "$SRC/wgpu-native/ffi/webgpu-headers/"*.h "$OUT/wgpu/include/" 2>/dev/null || true
-    echo "   headers: $(ls "$OUT/wgpu/include" | tr '\n' ' ')"
+    # host/render_wgpu.c includes <webgpu/webgpu.h> and <webgpu/wgpu.h>, which is the layout
+    # wgpu-native's own release packages use (include/webgpu/)
+    mkdir -p "$OUT/wgpu/include/webgpu"
+    cp "$SRC/wgpu-native/ffi/webgpu-headers/webgpu.h" "$OUT/wgpu/include/webgpu/"
+    cp "$SRC/wgpu-native/ffi/wgpu.h" "$OUT/wgpu/include/webgpu/"
+    echo "   headers: $(find "$OUT/wgpu/include" -type f | tr '\n' ' ')"
 fi
 
 # ---------------------------------------------------------------- ffmpeg (Bink only)

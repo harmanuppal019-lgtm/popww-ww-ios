@@ -15,7 +15,7 @@ on:
 
 jobs:
   build:
-    runs-on: macos-14
+    runs-on: macos-26
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -43,21 +43,29 @@ jobs:
 
       - name: Configure
         run: |
-          cmake -B build-ios -G Xcode \
+          cmake -B build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_OSX_SYSROOT=iphoneos \
             -DRC_REPO="$PWD" \
             -DWGPU="$PWD/deps/wgpu" \
             -DFFMPEG="$PWD/deps/ffmpeg"
 
+      # three at a time: a few of the generated files are ~10-27 MB of C and a full parallel
+      # xcodebuild/ninja run exhausts the runner's RAM (ld gets killed)
       - name: Build
-        run: cmake --build build-ios --config Release -- -quiet
+        env:
+          CMAKE_BUILD_PARALLEL_LEVEL: 3
+        run: cmake --build build-ios --config Release
 
       - name: Package unsigned ipa
         run: |
+          APP=$(find build-ios -maxdepth 2 -name "POPWW.app" -type d | head -1)
+          test -n "$APP"
+          echo "app: $APP"
           mkdir -p Payload
-          cp -R build-ios/Release-iphoneos/POPWW.app Payload/
+          cp -R "$APP" Payload/
           # no game data in the bundle: it is copied into Documents/game on the device
           rm -rf Payload/POPWW.app/game
           zip -qry POPWW-unsigned.ipa Payload

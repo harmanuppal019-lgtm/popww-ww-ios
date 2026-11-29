@@ -24,6 +24,12 @@
     <true/>
     <key>MinimumOSVersion</key>
     <string>14.0</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array>
+        <string>iPhoneOS</string>
+    </array>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
     <key>UIDeviceFamily</key>
     <array>
         <integer>1</integer>

@@ -11,9 +11,11 @@
  * Game data lives in <Documents>/game so it can be copied in with the Files app or iTunes file
  * sharing, the same workflow the Porthole build uses.
  */
+#import "ios.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
+#include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -34,6 +36,12 @@ int g_window_w = 1024, g_window_h = 768;
 extern uint32_t host_video_width(void), host_video_height(void);
 
 /* ------------------------------------------------------------------ view */
+
+@interface RCMetalView : UIView
+@end
+
+@interface RCViewController : UIViewController
+@end
 
 @implementation RCMetalView
 + (Class)layerClass { return [CAMetalLayer class]; }
