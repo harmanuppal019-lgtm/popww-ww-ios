@@ -291,13 +291,6 @@ static void ui_note(const Texture *t, float x, float y) {
     for (uint32_t i = 0; i < g_ui_n; i++) if (g_ui[i].hash == t->content_hash) return;
     if (g_ui_n < UI_TEX_MAX) { UiTex *u = &g_ui[g_ui_n++]; u->hash = t->content_hash; u->wh = t->lw[0] | t->lh[0] << 16; u->x = x; u->y = y; }
 }
-static int shader_positiont(const Shader *sh) {
-    /* D3DDECLUSAGE_POSITIONT (9): screen-space UI vertices, never world geometry */
-    if (!sh || !sh->elems) return 0;
-    for (uint32_t k = 0; k + 1 < sh->n_elems; k++)
-        if (((const uint8_t *)sh->elems)[8 * k + 6] == 9) return 1;
-    return 0;
-}
 static void hud_block_anchor(const HudBlock *b, float vw, float vh, float *ax, float *ay) {
     /* A block that hugs a screen edge grows away from it (a caption on the bottom edge grows upwards, a
        gauge on the left edge grows rightwards); everything else grows about its own centre, which keeps
@@ -752,13 +745,15 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
 #undef IDX
 
     /* ---- HUD scale (RC_HUD_SCALE=<factor>) ------------------------------------------------
-       In play the game draws its HUD (minimap, gauges, tutorial captions, in-engine subtitles) with a few
-       2D vertex shaders after the scene: small textured quads, blending on and depth writes off. Scaling
-       such a quad about the centre of the block it belongs to makes small HUD text readable on a phone
-       while keeping the block where the game put it. A block is a run of draws of one shader whose
-       rectangles are close together (a caption's lines, a gauge's parts); the rectangle comes from the
-       previous frame, so every draw of a block scales about the same point and the layout cannot drift
-       within a frame.
+       In play the game draws its HUD (minimap, gauges, tutorial captions, in-engine subtitles) as small
+       quads after the scene, blending on and depth writes off. Most are pre-transformed XYZRHW vertices
+       (FVF) already in screen pixels. Some HUD pieces use a 2D vertex shader, which is also used for
+       world-space billboards and glows, so a shader draw is only HUD when every clip w is 1 (perspective
+       world draws have varying w).
+       Scaling a quad about the centre of the block it belongs to makes small HUD text readable on a phone
+       while keeping the block where the game put it. A block is a run of draws of one shader/layout whose
+       rectangles are close together (a caption's lines, a gauge's parts); its anchor is fixed when the
+       block first appears, so icons fading in or out cannot move the widget.
        A shader draw's vertices are shader inputs, not screen positions, so a candidate draw runs its
        vertex shader on the CPU to find its rectangle (hud_budget bounds that work per frame). Draws whose
        rectangle does not fit the screen (3D geometry, full-screen effects) or is larger than a HUD widget
@@ -766,7 +761,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
        RC_HUD_GROUP=0 anchors every draw on its own; RC_HUD_STATE=0 keeps draws that do not blend or that
        write depth; RC_HUD_VS=hex,... picks the shaders (default: the game's 2D overlay ones);
        RC_HUD_PHASE is a bitmask of game phases (0 play, 1 menu, 2 movie; default 5 = play and movie);
-       RC_HUD_W1=0 also scales perspective draws (world billboards; default 1 keeps only clip-space w == 1);
+       RC_HUD_W1=0 also scales shader draws with perspective w (world billboards);
        RC_LOG_UI=1 logs a HUD frame every 2 s with the block and anchor. */
     extern int gamephase_current(void);   /* host/gamephase.c: 0 play, 1 menu, 2 movie */
     static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 1, hud_vs_n, hud_log_all, hud_w1 = 1;
@@ -804,12 +799,14 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                 hud_scale100 / 100.f, hud_group, hud_state, hud_w1, hud_vs_n, hud_prims, hud_phases, hud_maxsize);
     }
     float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
+    const int hud_fvf = !sh && L.pos_type == 0x4;   /* pre-transformed XYZRHW: screen-space UI, never world geometry */
     int hud_cand = 0;
-    if (hud_scale100 > 100 && sh) {
+    if (hud_scale100 > 100 && (sh || hud_fvf)) {
         int ph = gamephase_current();
         int ph_ok = ph >= 0 && ph < 32 && ((hud_phases >> ph) & 1u);
         if (ph_ok && (hud_prims <= 0 || prim_count * 3u <= (uint32_t)hud_prims)) {
-            for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
+            if (hud_fvf) hud_cand = 1;   /* no shader to match; the layout itself is the screen-space signal */
+            else for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
             if (hud_cand && hud_state && (st->rs[27] == 0 || st->rs[14] != 0)) hud_cand = 0;   /* HUD is blended, never writes depth */
             if (hud_cand && g_hud_budget < prim_count * 3u) hud_cand = 0;
             if (hud_cand) g_hud_budget -= prim_count * 3u;
@@ -986,7 +983,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
             if (py > y1) y1 = py;
             ok = 1;
         }
-        const int sane = (!hud_w1 || w1 || shader_positiont(sh)) &&
+        const int sane = (!hud_w1 || w1 || hud_fvf) &&
                          x0 >= -4.f && y0 >= -4.f && x1 <= vw + 4.f && y1 <= vh + 4.f &&
                          x1 - x0 <= vw * hud_maxsize && y1 - y0 <= vh * hud_maxsize;
         if (ok && sane && x1 - x0 > 0.5f && y1 - y0 > 0.5f) {
