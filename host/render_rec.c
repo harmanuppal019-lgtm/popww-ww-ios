@@ -973,10 +973,18 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         int ok = 0, w1 = 1;
         for (uint32_t i = 0; i < n; i++) {
             const CVert *v = &cv[i];
-            if (!(v->w > 0.f) || !isfinite(v->x) || !isfinite(v->y)) continue;
-            if (fabsf(v->w - 1.f) > 0.01f) w1 = 0;   /* world-space billboard, not a 2D overlay */
-            float px = (v->x / v->w * 0.5f + 0.5f) * vw + (float)st->viewport.x;
-            float py = (0.5f - v->y / v->w * 0.5f) * vh + (float)st->viewport.y;
+            if (!isfinite(v->x) || !isfinite(v->y)) continue;
+            float px, py;
+            if (hud_fvf) {
+                /* XYZRHW: x,y are already screen pixels, not clip coordinates */
+                px = v->x;
+                py = v->y;
+            } else {
+                if (!(v->w > 0.f)) continue;
+                if (fabsf(v->w - 1.f) > 0.01f) w1 = 0;   /* world-space billboard, not a 2D overlay */
+                px = (v->x / v->w * 0.5f + 0.5f) * vw + (float)st->viewport.x;
+                py = (0.5f - v->y / v->w * 0.5f) * vh + (float)st->viewport.y;
+            }
             if (px < x0) x0 = px;
             if (px > x1) x1 = px;
             if (py < y0) y0 = py;
