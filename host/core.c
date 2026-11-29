@@ -253,6 +253,13 @@ static void video_size(uint32_t *w, uint32_t *h) {
 int g_game_aspect_w = 4, g_game_aspect_h = 3;   /* set from the game's back buffer size (host/d3d9.c) */
 uint32_t host_video_width(void) { uint32_t w, h; video_size(&w, &h); return w; }
 uint32_t host_video_height(void) { uint32_t w, h; video_size(&w, &h); return h; }
+/* The camera FOV divides by the constant at 0x8bb9b8 (1.0, the 4:3 value). nemesis2000's pop2w.dll rewrites that one
+   instruction to divide by (H/W)/0.75 = (4/3)/aspect, widening the view for the screen's shape. Same value here. */
+float host_widescreen_fov(void) {
+    uint32_t w, h;
+    video_size(&w, &h);
+    return (float)(((double)h / (double)w) / 0.75);
+}
 int map_path(const char *guest, char *host, size_t n) {
     char full[1024];
     /* make absolute in Windows form */

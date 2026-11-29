@@ -57,6 +57,37 @@ for f in glob.glob(sys.argv[1] + "/*.c"):
     if b2 != body and "cmp eax, 0x320" in body:   # only the WW parser (it also checks 800x600 next)
         open(f, "w").write(s[:i] + b2 + s[j:])
         done += 2
+# Warrior Within widescreen, ported from nemesis2000's pop2w.dll:
+# - FUN_00414490 keeps the profile's saved mode (1024x768) when it is available and never tries the host size below.
+#   pop2w NOPs the jump at 0x4144a0; remove the generated branch so the patched 800x600 slot always runs.
+# - The camera FOV divides by the constant 1.0 at 0x8bb9b8. pop2w rewrites that one operand to (H/W)/0.75, which is
+#   (4/3)/aspect; call host_widescreen_fov() (host/core.c) instead of patching the shared constant in guest memory.
+for f in glob.glob(sys.argv[1] + "/*.c"):
+    s = open(f).read()
+    changed = False
+    if "void f_00414490(" in s:
+        i = s.index("void f_00414490(")
+        j = s.index("\n}\n", i)
+        body = s[i:j]
+        old = "    if (!r->zf) goto L_004144eb; /* jne 0x4144eb */\n"
+        if old in body:
+            body = body.replace(old, "    /* jne 0x4144eb (widescreen: always try the host size) */\n", 1)
+            s = s[:i] + body + s[j:]
+            changed = True
+            done += 1
+    if "void f_00744ff0(" in s:
+        i = s.index("void f_00744ff0(")
+        j = s.index("\n}\n", i)
+        body = s[i:j]
+        old = "    x->s[0] = FPRESx(x, FDIVx(x, (double)RF32((uint32_t)(0x8bb9b8u)), x->s[0])); /* fdivr dword ptr [0x8bb9b8] */"
+        new = "    x->s[0] = FPRESx(x, FDIVx(x, (double)({ extern float host_widescreen_fov(void); host_widescreen_fov(); }), x->s[0])); /* fdivr dword ptr [0x8bb9b8] (widescreen FOV) */"
+        if old in body:
+            s = s[:i] + body.replace(old, new, 1) + s[j:]
+            changed = True
+            done += 1
+    if changed:
+        open(f, "w").write(s)
+
 # Two Thrones: the Hardware.INI Resolutions parser (FUN_00418bf0) keeps only 4:3 and 16:9 modes (|w/h - r| < 0.001), so
 # a phone-shaped mode (1170x540 on 19.5:9) was dropped and the game quit (FindAvailableDisplayMode, ExitProcess 1001).
 # Its 16:9 compare takes the host's shape instead.

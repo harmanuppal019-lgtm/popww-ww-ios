@@ -114,9 +114,18 @@ def pull_log(out: Path, bundle: str, tail: int) -> None:
             print(line)
 
 
+def pull_crash(out: Path) -> None:
+    """Newest POPWW crash report, if the app died on its own."""
+    out.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run([sys.executable, "-m", "pymobiledevice3", "crash", "pull", str(out),
+                        "--match", "^POPWW"], capture_output=True, text=True, timeout=600)
+    files = sorted(out.glob("POPWW-*.ips"), key=lambda p: p.stat().st_mtime)
+    print(f"[device] crash reports: {len(files)}" + (f", newest {files[-1].name}" if files else ""))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["launch", "kill", "shot", "log", "push", "run", "bundles"])
+    ap.add_argument("cmd", choices=["launch", "kill", "shot", "log", "push", "run", "bundles", "crash"])
     ap.add_argument("args", nargs="*")
     ap.add_argument("--bundle", default=DEFAULT_BUNDLE, help="prefix; the team id is resolved on the device")
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
@@ -128,6 +137,9 @@ def main() -> int:
     if a.cmd == "bundles":
         for b in installed_bundles(a.bundle):
             print(b)
+        return 0
+    if a.cmd == "crash":
+        pull_crash(HERE.parent / "work" / "crashes")
         return 0
     bundle = resolve(a.bundle)
 

@@ -1335,8 +1335,14 @@ W(GetPrivateProfileStringA) {
         snprintf(v, sizeof v, "%u,%u,32", host_video_width(), host_video_height());
     }
 #else
-    if (ARG(1) && !strcasecmp(GSTR(ARG(1)), "Resolutions") && !strstr(v, "1920,1080") && v[0])   /* offer 1080p too */
-        strncat(v, ",1920,1080,32", sizeof v - strlen(v) - 1);
+    /* Offer the host's own size. On iOS Hardware.ini still holds a PC's mode list, so without this the widescreen
+       size the game is about to be run at (host/core.c video_size) is missing from the mode list and the game quits. */
+    if (ARG(1) && !strcasecmp(GSTR(ARG(1)), "Resolutions") && v[0]) {
+        extern uint32_t host_video_width(void), host_video_height(void);
+        char m[64];
+        snprintf(m, sizeof m, ",%u,%u,32", host_video_width(), host_video_height());
+        if (!strstr(v, m)) strncat(v, m, sizeof v - strlen(v) - 1);
+    }
 #endif
     uint32_t n = ARG(4);
     if (env_flag("RC_LOG_INI")) fprintf(stderr, "[ini] %s [%s] %s = '%s' (default '%s')\n", GSTR(ARG(5)), ARG(0) ? GSTR(ARG(0)) : "-", ARG(1) ? GSTR(ARG(1)) : "-", v, def);
