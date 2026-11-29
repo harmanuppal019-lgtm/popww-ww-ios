@@ -278,14 +278,18 @@ static UiTex g_ui[UI_TEX_MAX], g_ui_last[UI_TEX_MAX];
 static uint32_t g_ui_n, g_ui_last_n;
 
 /* HUD blocks (RC_HUD_SCALE, see rec_draw_impl): a run of HUD draws that belong together (a caption's
-   lines, a gauge's parts) scaled about one point. The anchor is fixed the first time the block is seen,
-   so the widget cannot slide when icons fade in or out and change its rectangle. */
+   lines, a gauge's parts) scaled by one affine. Its type and anchor are fixed when its first rectangle is
+   complete, so the widget cannot slide or distort when icons fade in or out. A block is transformed from
+   its second frame, once that rectangle (all of its draws) is known. */
 #define HUD_BLOCK_MAX 24
-typedef struct { uint32_t vs, n, fresh; float x0, y0, x1, y1; float ax, ay; } HudBlock;   /* ax/ay: anchor as a fraction of the viewport */
+enum { HUD_GENERAL = 0, HUD_DIAL = 1, HUD_BAR = 2 };
+typedef struct { uint32_t vs, n, fresh; int cls; float x0, y0, x1, y1; float ax, ay; } HudBlock;   /* ax/ay: anchor as a fraction of the viewport; cls < 0: not classified yet */
 static HudBlock g_hb[HUD_BLOCK_MAX], g_hb_prev[HUD_BLOCK_MAX];
 static uint32_t g_hb_n, g_hb_prev_n;
 static uint32_t g_hud_budget;   /* vertices the HUD may still run on the CPU this frame */
+static uint32_t g_hud_probe_budget;   /* (RC_HUD_DEBUG) vertices the rejected-draw probe may run this frame */
 static int g_hud_log_on;        /* a HUD frame is logged (one every 2 s) */
+static int g_hud_dbg_n;         /* RC_HUD_DEBUG lines written this frame */
 static void ui_note(const Texture *t, float x, float y) {
     if (!t->content_hash) return;
     for (uint32_t i = 0; i < g_ui_n; i++) if (g_ui[i].hash == t->content_hash) return;
@@ -299,20 +303,33 @@ static void hud_block_anchor(const HudBlock *b, float vw, float vh, float *ax, f
     *ax = (b->x0 < vw * 0.05f ? b->x0 : b->x1 > vw * 0.95f ? b->x1 : ccx) / vw;
     *ay = (b->y1 < vh * 0.08f ? b->y0 : b->y0 > vh * 0.92f ? b->y1 : ccy) / vh;
 }
+static void hud_classify(HudBlock *b, float vw, float vh) {
+    /* The dial is the one widget the desktop fix pins to the HUD box's top-left; a wide, thin strip at the
+       bottom is the health bar, which keeps its centre and bottom edge; everything else grows in place. */
+    const float bw = b->x1 - b->x0, bh = b->y1 - b->y0;
+    if (b->vs == 0x10083u && b->x0 < vw * 0.35f && b->y0 < vh * 0.35f &&
+        bw < vw * 0.35f && bh < vh * 0.35f)
+        b->cls = HUD_DIAL;
+    else if (bw > vw * 0.55f && bh < vh * 0.08f && b->y0 > vh * 0.6f)
+        b->cls = HUD_BAR;
+    else
+        b->cls = HUD_GENERAL;
+    if (b->cls == HUD_BAR) { b->ax = (b->x0 + b->x1) * 0.5f / vw; b->ay = b->y1 / vh; }
+    else if (b->cls == HUD_DIAL) { b->ax = (b->x0 + b->x1) * 0.5f / vw; b->ay = (b->y0 + b->y1) * 0.5f / vh; }
+    else hud_block_anchor(b, vw, vh, &b->ax, &b->ay);
+    b->fresh = 0;
+}
 static void ui_frame_done(uint32_t frame) {
     if (g_cam_seen) memcpy(g_cam_last, g_cam_c, sizeof g_cam_c);
     g_cam_seen = 0;
-    {   /* HUD blocks: a block that first appeared this frame gets its anchor from the completed
-           rectangle (all of its draws, not just the first), then keeps that anchor for as long as the
+    {   /* HUD blocks: a block that first appeared this frame is classified and gets its anchor from the
+           completed rectangle (all of its draws, not just the first), then keeps both for as long as the
            block lives. Following the rectangle every frame made the whole widget slide whenever an icon
            or a transparent edge changed the rectangle. */
         const float vw = (float)g_tgt_lw, vh = (float)g_tgt_lh;
         if (vw > 0.f && vh > 0.f)
         for (uint32_t i = 0; i < g_hb_n; i++) {
-            if (g_hb[i].fresh || g_hb[i].ax < 0.f) {
-                hud_block_anchor(&g_hb[i], vw, vh, &g_hb[i].ax, &g_hb[i].ay);
-                g_hb[i].fresh = 0;
-            }
+            if (g_hb[i].cls < 0) hud_classify(&g_hb[i], vw, vh);
         }
     }
     memcpy(g_hb_prev, g_hb, sizeof(HudBlock) * g_hb_n);
@@ -326,7 +343,9 @@ static void ui_frame_done(uint32_t frame) {
             if (!cap) cap = 20000u;
         }
         g_hud_budget = cap;
+        g_hud_probe_budget = 4000u;
     }
+    g_hud_dbg_n = 0;
     {
         static uint32_t tick;
         g_hud_log_on = ((++tick % 60) == 0);
@@ -750,25 +769,38 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
        (FVF) already in screen pixels. Some HUD pieces use a 2D vertex shader, which is also used for
        world-space billboards and glows, so a shader draw is only HUD when every clip w is 1 (perspective
        world draws have varying w).
-       Scaling a quad about the centre of the block it belongs to makes small HUD text readable on a phone
-       while keeping the block where the game put it. A block is a run of draws of one shader/layout whose
-       rectangles are close together (a caption's lines, a gauge's parts); its anchor is fixed when the
-       block first appears, so icons fading in or out cannot move the widget.
+
+       The game maps its 640x480 HUD into a centred 720x332 box (x = 225 + 1.125 xd, y = 101.7 + 0.692 yd),
+       stretching the art 1.625x horizontally. Every block therefore gets its own screen-space affine:
+       the dial is pinned to the box's top-left (x' = s(x - 225), y' = s*1.625(y - 101.7)), which makes it
+       circular again; the wide bottom bar keeps its centre and bottom edge, with a width factor that
+       still fits the picture; every other block grows about the anchor it was given (sx = s, sy = s*1.625).
+       s is the phone readability scale (1.75), and the 1.625 undoes the box's horizontal stretch so the
+       art is uniform. Menus and movie subtitles keep their own layout: only play (bit 0) is on by default.
+
+       A block is a run of draws of one shader whose rectangles are close together (a caption's lines, a
+       gauge's parts). It is classified and its anchor fixed when its first rectangle is complete, so it
+       is transformed from its second frame on: icons fading in or out cannot move or distort it.
+
        A shader draw's vertices are shader inputs, not screen positions, so a candidate draw runs its
        vertex shader on the CPU to find its rectangle (hud_budget bounds that work per frame). Draws whose
        rectangle does not fit the screen (3D geometry, full-screen effects) or is larger than a HUD widget
        are not scaled: RC_HUD_MAXSIZE sets that limit.
        RC_HUD_GROUP=0 anchors every draw on its own; RC_HUD_STATE=0 keeps draws that do not blend or that
        write depth; RC_HUD_VS=hex,... picks the shaders (default: the game's 2D overlay ones);
-       RC_HUD_PHASE is a bitmask of game phases (0 play, 1 menu, 2 movie; default 5 = play and movie);
+       RC_HUD_PHASE is a bitmask of game phases (0 play, 1 menu, 2 movie; default 1 = play only);
        RC_HUD_W1=0 also scales shader draws with perspective w (world billboards);
-       RC_LOG_UI=1 logs a HUD frame every 2 s with the block and anchor. */
+       RC_HUD_K sets the vertical compensation (default 1.625); RC_HUD_BARX the bar's width factor (1.077);
+       RC_HUD_DEBUG=1 logs FVF draws the HUD test rejected (wide ones, or all with 2) and probes small
+       blended shader draws that are not in RC_HUD_VS; RC_LOG_UI=1 logs a HUD frame every 2 s. */
     extern int gamephase_current(void);   /* host/gamephase.c: 0 play, 1 menu, 2 movie */
-    static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 1, hud_vs_n, hud_log_all, hud_w1 = 1;
+    static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 1, hud_vs_n, hud_log_all, hud_w1 = 1, hud_dbg = -1;
     static long hud_prims = 600;              /* RC_HUD_PRIMS: skip candidate draws above this many vertices */
-    static unsigned hud_phases = 5u;          /* RC_HUD_PHASE: bitmask of game phases the HUD is scaled in (bit 0 play, bit 2 movie) */
+    static unsigned hud_phases = 1u;          /* RC_HUD_PHASE: bitmask of game phases the HUD is scaled in (bit 0 play) */
     static float hud_maxsize = 0.65f;         /* RC_HUD_MAXSIZE: a block wider or taller than this fraction of the screen is not HUD */
     static float hud_smax = 3.0f;             /* RC_HUD_MAXSCALE: never enlarge more than this */
+    static float hud_k = 1.625f;              /* RC_HUD_K: vertical compensation for the HUD box's horizontal stretch */
+    static float hud_barx = 1.077f;           /* RC_HUD_BARX: the wide bottom bar's width factor (measured on the desktop bar) */
     static uint32_t hud_vs[8];
     if (hud_scale100 < 0) {
         const char *e = getenv("RC_HUD_SCALE");
@@ -781,7 +813,10 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         if ((e = getenv("RC_HUD_PHASE")) != NULL) hud_phases = (unsigned)strtoul(e, NULL, 0);
         if ((e = getenv("RC_HUD_MAXSIZE")) != NULL) { float a = 0.f; if (sscanf(e, "%f", &a) == 1 && a > 0.1f && a <= 1.f) hud_maxsize = a; }
         if ((e = getenv("RC_HUD_MAXSCALE")) != NULL) { float a = 0.f; if (sscanf(e, "%f", &a) == 1 && a > 1.f && a < 8.f) hud_smax = a; }
+        if ((e = getenv("RC_HUD_K")) != NULL) { float a = 0.f; if (sscanf(e, "%f", &a) == 1 && a > 0.5f && a < 4.f) hud_k = a; }
+        if ((e = getenv("RC_HUD_BARX")) != NULL) { float a = 0.f; if (sscanf(e, "%f", &a) == 1 && a > 0.5f && a < 4.f) hud_barx = a; }
         hud_log_all = getenv("RC_HUD_LOG_ALL") != NULL;
+        hud_dbg = getenv("RC_HUD_DEBUG") ? atoi(getenv("RC_HUD_DEBUG")) : 0;
         static const uint32_t def[] = { 0x1007du, 0x10083u, 0x10089u, 0x10095u };
         for (int i = 0; i < 4; i++) hud_vs[hud_vs_n++] = def[i];
         if ((e = getenv("RC_HUD_VS")) != NULL) {
@@ -795,21 +830,32 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                 while (*e == ',' || *e == ' ') e++;
             }
         }
-        fprintf(stderr, "[hud] scale %.2f, group %d, state %d, w1 %d, %d shaders, prims %ld, phases %#x, maxsize %.2f\n",
-                hud_scale100 / 100.f, hud_group, hud_state, hud_w1, hud_vs_n, hud_prims, hud_phases, hud_maxsize);
+        fprintf(stderr, "[hud] scale %.2f, k %.3f, barx %.3f, group %d, state %d, w1 %d, %d shaders, prims %ld, phases %#x, maxsize %.2f, debug %d\n",
+                hud_scale100 / 100.f, hud_k, hud_barx, hud_group, hud_state, hud_w1, hud_vs_n, hud_prims, hud_phases, hud_maxsize, hud_dbg);
     }
-    float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
+    float hud_sx = 0.f, hud_sy = 0.f, hud_ox = 0.f, hud_oy = 0.f;
     const int hud_fvf = !sh && L.pos_type == 0x4;   /* pre-transformed XYZRHW: screen-space UI, never world geometry */
-    int hud_cand = 0;
+    int hud_cand = 0, hud_probe = 0, hud_why = 0;
     if (hud_scale100 > 100 && (sh || hud_fvf)) {
         int ph = gamephase_current();
         int ph_ok = ph >= 0 && ph < 32 && ((hud_phases >> ph) & 1u);
-        if (ph_ok && (hud_prims <= 0 || prim_count * 3u <= (uint32_t)hud_prims)) {
-            if (hud_fvf) hud_cand = 1;   /* no shader to match; the layout itself is the screen-space signal */
-            else for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
-            if (hud_cand && hud_state && (st->rs[27] == 0 || st->rs[14] != 0)) hud_cand = 0;   /* HUD is blended, never writes depth */
-            if (hud_cand && g_hud_budget < prim_count * 3u) hud_cand = 0;
-            if (hud_cand) g_hud_budget -= prim_count * 3u;
+        if (!ph_ok) hud_why = 3;
+        else if (hud_prims > 0 && prim_count * 3u > (uint32_t)hud_prims) hud_why = 4;
+        else {
+            int listed = hud_fvf;   /* no shader to match; the layout itself is the screen-space signal */
+            if (!listed) for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { listed = 1; break; }
+            if (!listed && hud_dbg && sh && st->rs[27] != 0 && st->rs[14] == 0 &&
+                prim_count * 3u <= 96u && g_hud_probe_budget >= prim_count * 3u) {
+                listed = 1; hud_probe = 1;   /* debug: measure it, never transform it */
+            }
+            if (!listed) hud_why = 5;
+            else if (hud_state && (st->rs[27] == 0 || st->rs[14] != 0)) hud_why = 6;   /* HUD is blended, never writes depth */
+            else if (g_hud_budget < prim_count * 3u || (hud_probe && g_hud_probe_budget < prim_count * 3u)) hud_why = 7;
+            else {
+                if (hud_probe) g_hud_probe_budget -= prim_count * 3u;
+                else g_hud_budget -= prim_count * 3u;
+                hud_cand = 1;
+            }
         }
     }
 
@@ -965,8 +1011,9 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         if (nidx) { uint32_t *o = (uint32_t *)(cv + nv); for (uint32_t i = 0; i < n; i++) o[i] = idx[i] - lo; }
     }
 
-    /* where this HUD draw lands on the picture, then scale it about its block */
-    if (hud_cand) {
+    /* where this HUD draw lands on the picture; a probe only measures it, a real block gets its
+       block's affine */
+    if (hud_cand || (hud_dbg && hud_fvf)) {
         const float vw = (float)(st->viewport.w ? st->viewport.w : g_tgt_lw);
         const float vh = (float)(st->viewport.h ? st->viewport.h : g_tgt_lh);
         float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
@@ -1000,76 +1047,116 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                                     : (bw <= vw * hud_maxsize && bh <= vh * hud_maxsize);
         const int sane = (!hud_w1 || w1 || hud_fvf) &&
                          x0 >= -4.f && y0 >= -4.f && x1 <= vw + 4.f && y1 <= vh + 4.f && size_ok;
-        if (ok && sane && x1 - x0 > 0.5f && y1 - y0 > 0.5f) {
-            const HudBlock *ab = NULL;
-            if (hud_group) {
-                HudBlock *b = NULL;
-                float bd = 1e9f;
-                for (uint32_t i = 0; i < g_hb_n; i++) {   /* the block this draw continues */
-                    HudBlock *t = &g_hb[i];
-                    if (t->vs != st->vs) continue;
-                    float dx = (t->x0 + t->x1 - x0 - x1) * 0.5f, dy = (t->y0 + t->y1 - y0 - y1) * 0.5f;
-                    float d = dx * dx + dy * dy;
-                    if (d < bd && fabsf(dx) < 200.f && fabsf(dy) < 60.f) { bd = d; b = t; }
-                }
-                if (!b && g_hb_n < HUD_BLOCK_MAX) {
-                    b = &g_hb[g_hb_n++];
-                    b->vs = st->vs; b->n = 0; b->fresh = 1; b->x0 = x0; b->y0 = y0; b->x1 = x1; b->y1 = y1;
-                    b->ax = b->ay = -1.f;
-                }
-                if (b) {
-                    b->n++;
-                    if (x0 < b->x0) b->x0 = x0;
-                    if (y0 < b->y0) b->y0 = y0;
-                    if (x1 > b->x1) b->x1 = x1;
-                    if (y1 > b->y1) b->y1 = y1;
-                }
-                if (b && b->ax < 0.f) {   /* this block's anchor: the same block last frame, else its own rectangle */
-                    const HudBlock *t = NULL;
-                    bd = 1e9f;
-                    for (uint32_t i = 0; i < g_hb_prev_n; i++) {
-                        const HudBlock *p = &g_hb_prev[i];
-                        if (p->vs != st->vs || p->ax < 0.f) continue;
-                        float dx = (p->x0 + p->x1 - b->x0 - b->x1) * 0.5f, dy = (p->y0 + p->y1 - b->y0 - b->y1) * 0.5f;
-                        float d = dx * dx + dy * dy;
-                        if (d < bd && fabsf(dx) < 250.f && fabsf(dy) < 70.f) { bd = d; t = p; }
-                    }
-                    if (t) { b->ax = t->ax; b->ay = t->ay; b->fresh = 0; }
-                    else hud_block_anchor(b, vw, vh, &b->ax, &b->ay);
-                }
-                ab = b;
-            }
-            HudBlock own = { st->vs, 1, 0, x0, y0, x1, y1, -1.f, -1.f };
-            if (!ab) {
-                hud_block_anchor(&own, vw, vh, &own.ax, &own.ay);
-                ab = &own;
-            }
-            float ax = ab->ax * vw, ay = ab->ay * vh;
-            if (ab->ax < 0.f || ab->ay < 0.f) {   /* a block that appeared this frame: place it now */
-                float tax, tay;
-                hud_block_anchor(ab, vw, vh, &tax, &tay);
-                ax = tax * vw; ay = tay * vh;
-            }
-            float s = fminf(hud_scale100 / 100.f, hud_smax);
-            {   /* a wide bar gets only the growth that still fits on the picture */
-                const float blockw = ab->x1 - ab->x0, blockh = ab->y1 - ab->y0;
-                if (blockw > 1.f) s = fminf(s, vw * 0.98f / blockw);
-                if (blockh > 1.f) s = fminf(s, vh * 0.98f / blockh);
-                if (s < 1.f) s = 1.f;
-            }
-            if (s > 1.f) {
-                hud_s = s;
-                hud_cx = (ax - (float)st->viewport.x) / vw * 2.f - 1.f;
-                hud_cy = 1.f - (ay - (float)st->viewport.y) / vh * 2.f;
-            }
-            if (hud_log && g_hud_log_on && (s > 1.f || hud_log_all)) {
+        const int wide_short = bw > vw * 0.4f && bh < vh * 0.2f;
+        if (!hud_cand) {
+            if (hud_dbg && g_hud_dbg_n < 40 && (hud_dbg >= 2 || wide_short)) {
                 Texture *t = com_data(st->texture[0]);
-                fprintf(stderr, "[hud] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f block %.0f,%.0f-%.0f,%.0f anchor %.0f,%.0f scale %.2f z %u/%u/%u blend %u %u/%u%s\n",
-                        g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
-                        x0, y0, x1, y1, ab->x0, ab->y0, ab->x1, ab->y1, ax, ay, s,
-                        st->rs[7], st->rs[14], st->rs[23], st->rs[27], st->rs[19], st->rs[20],
-                        s > 1.f ? "" : " (not scaled)");
+                fprintf(stderr, "[hudx] #%04u vs %x fvf %d tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f why %d z %u/%u/%u blend %u %u/%u\n",
+                        g_f_drawn - 1, st->vs, hud_fvf, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                        x0, y0, x1, y1, hud_why, st->rs[7], st->rs[14], st->rs[23], st->rs[27], st->rs[19], st->rs[20]);
+                g_hud_dbg_n++;
             }
+        } else if (ok && sane && bw > 0.5f && bh > 0.5f) {
+            if (hud_probe) {
+                if (hud_dbg && g_hud_dbg_n < 40 && (hud_dbg >= 2 || wide_short)) {
+                    Texture *t = com_data(st->texture[0]);
+                    fprintf(stderr, "[hudp] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f z %u/%u/%u blend %u %u/%u\n",
+                            g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                            x0, y0, x1, y1, st->rs[7], st->rs[14], st->rs[23], st->rs[27], st->rs[19], st->rs[20]);
+                    g_hud_dbg_n++;
+                }
+            } else {
+                const HudBlock *ab = NULL;
+                if (hud_group) {
+                    HudBlock *b = NULL;
+                    float bd = 1e9f;
+                    for (uint32_t i = 0; i < g_hb_n; i++) {   /* the block this draw continues */
+                        HudBlock *t = &g_hb[i];
+                        if (t->vs != st->vs) continue;
+                        float dx = (t->x0 + t->x1 - x0 - x1) * 0.5f, dy = (t->y0 + t->y1 - y0 - y1) * 0.5f;
+                        float d = dx * dx + dy * dy;
+                        if (d < bd && fabsf(dx) < 200.f && fabsf(dy) < 60.f) { bd = d; b = t; }
+                    }
+                    if (!b && g_hb_n < HUD_BLOCK_MAX) {
+                        b = &g_hb[g_hb_n++];
+                        b->vs = st->vs; b->n = 0; b->fresh = 1; b->cls = -1;
+                        b->x0 = x0; b->y0 = y0; b->x1 = x1; b->y1 = y1;
+                        b->ax = b->ay = -1.f;
+                    }
+                    if (b) {
+                        b->n++;
+                        if (x0 < b->x0) b->x0 = x0;
+                        if (y0 < b->y0) b->y0 = y0;
+                        if (x1 > b->x1) b->x1 = x1;
+                        if (y1 > b->y1) b->y1 = y1;
+                    }
+                    if (b && b->ax < 0.f) {   /* this block's class and anchor: the same block last frame */
+                        const HudBlock *t = NULL;
+                        bd = 1e9f;
+                        for (uint32_t i = 0; i < g_hb_prev_n; i++) {
+                            const HudBlock *p = &g_hb_prev[i];
+                            if (p->vs != st->vs || p->ax < 0.f || p->cls < 0) continue;
+                            float dx = (p->x0 + p->x1 - b->x0 - b->x1) * 0.5f, dy = (p->y0 + p->y1 - b->y0 - b->y1) * 0.5f;
+                            float d = dx * dx + dy * dy;
+                            if (d < bd && fabsf(dx) < 250.f && fabsf(dy) < 70.f) { bd = d; t = p; }
+                        }
+                        if (t) { b->ax = t->ax; b->ay = t->ay; b->cls = t->cls; b->fresh = 0; }
+                        /* else: a block that appeared this frame settles in ui_frame_done, untransformed */
+                    }
+                    ab = b;
+                }
+                HudBlock own = { st->vs, 1, 0, -1, x0, y0, x1, y1, -1.f, -1.f };
+                if (!ab) {
+                    hud_classify(&own, vw, vh);
+                    ab = &own;
+                }
+                const float ax = ab->ax * vw, ay = ab->ay * vh;
+                const float blockw = ab->x1 - ab->x0, blockh = ab->y1 - ab->y0;
+                const int ready = ab->cls >= 0 && ab->ax >= 0.f && ab->ay >= 0.f;
+                float sx = 0.f, sy = 0.f, tx = 0.f, ty = 0.f;
+                if (ready) {
+                    const float base = fminf(hud_scale100 / 100.f, hud_smax);
+                    const float vx = (float)st->viewport.x, vy = (float)st->viewport.y;
+                    if (ab->cls == HUD_DIAL) {
+                        /* the 640x480 HUD box (720x332 at 1170x540) top-left is the dial's desktop anchor */
+                        const float q = vw / 1170.f;
+                        sx = base * q; sy = sx * hud_k;
+                        tx = vx * (1.f - sx) - sx * 225.f * q;
+                        ty = vy * (1.f - sy) - sy * 101.7f * q;
+                    } else if (ab->cls == HUD_BAR) {
+                        /* keep the bar's width readable but on the picture, and grow it upward from its bottom */
+                        sx = hud_barx * (base / 1.75f); sy = base;
+                        if (blockw > 1.f && sx * blockw > vw * 0.98f) sx = vw * 0.98f / blockw;
+                        if (blockh > 1.f && sy * blockh > vh * 0.98f) sy = vh * 0.98f / blockh;
+                        tx = ax * (1.f - sx); ty = ay * (1.f - sy);
+                    } else {
+                        /* the HUD box stretches art 1.625x horizontally: undo that, then grow for the phone */
+                        sx = base; sy = base * hud_k;
+                        if (blockw > 1.f) sx = fminf(sx, vw * 0.98f / blockw);
+                        if (blockh > 1.f) sy = fminf(sy, vh * 0.98f / blockh);
+                        tx = ax * (1.f - sx); ty = ay * (1.f - sy);
+                    }
+                    if (sx > 1.001f && sy > 1.001f) {
+                        hud_sx = sx; hud_sy = sy;
+                        hud_ox = sx - 1.f + 2.f * (tx + (sx - 1.f) * vx) / vw;
+                        hud_oy = 1.f - sy - 2.f * (ty + (sy - 1.f) * vy) / vh;
+                    }
+                }
+                if (hud_log && g_hud_log_on && (hud_sx > 0.f || hud_log_all)) {
+                    Texture *t = com_data(st->texture[0]);
+                    fprintf(stderr, "[hud] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f block %.0f,%.0f-%.0f,%.0f cls %d anchor %.0f,%.0f scale %.2f,%.2f off %.1f,%.1f z %u/%u/%u blend %u %u/%u%s\n",
+                            g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                            x0, y0, x1, y1, ab->x0, ab->y0, ab->x1, ab->y1, ab->cls, ax, ay, sx, sy, tx, ty,
+                            st->rs[7], st->rs[14], st->rs[23], st->rs[27], st->rs[19], st->rs[20],
+                            hud_sx > 0.f ? "" : " (settling)");
+                }
+            }
+        } else if (hud_dbg && g_hud_dbg_n < 40 && (hud_dbg >= 2 || wide_short)) {
+            Texture *t = com_data(st->texture[0]);
+            fprintf(stderr, "[hudx] #%04u vs %x fvf %d tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f why 8%s z %u/%u/%u blend %u %u/%u\n",
+                    g_f_drawn - 1, st->vs, hud_fvf, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                    x0, y0, x1, y1, hud_probe ? " (probe)" : "", st->rs[7], st->rs[14], st->rs[23], st->rs[27], st->rs[19], st->rs[20]);
+            g_hud_dbg_n++;
         }
     }
     free(idx);
@@ -1093,7 +1180,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         mat_mul(st->transform[256], st->transform[2], wv);    /* WORLD * VIEW */
         mat_mul(wv, st->transform[3], u->mvp);                /* * PROJECTION */
     }
-    u->hud[0] = hud_s; u->hud[1] = hud_cx; u->hud[2] = hud_cy; u->hud[3] = 0.f;
+    u->hud[0] = hud_sx; u->hud[1] = hud_sy; u->hud[2] = hud_ox; u->hud[3] = hud_oy;
     u->vp[0] = (float)st->viewport.x; u->vp[1] = (float)st->viewport.y;
     u->vp[2] = (float)(st->viewport.w ? st->viewport.w : g_tgt_lw);
     u->vp[3] = (float)(st->viewport.h ? st->viewport.h : g_tgt_lh);

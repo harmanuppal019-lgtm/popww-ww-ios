@@ -24,7 +24,7 @@ typedef struct {
     float psc[8][4];
     float bem[4][4];
     float bel[4][4];
-    float hud[4];             /* HUD scale: x = factor (0: off), y/z = the anchor in clip space */
+    float hud[4];             /* HUD affine in clip space: xy = scale (x 0: off), zw = offset (multiplied by w) */
 } Uniforms;   /* 496 bytes */
 
 /* vs: a vertex shader handle when the shader runs on the GPU (0: vertices arrive as CVert) */
