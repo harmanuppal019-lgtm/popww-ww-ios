@@ -50,13 +50,30 @@ jobs:
           echo "generated files: $(ls out_all/*.c | wc -l)"
           test -f out_all/recomp_stubs.c
 
+      # the generated C is 258 MB and never changes: compiling it once and reusing the objects is the
+      # difference between a ~40 minute build and a ~5 minute one
+      - name: ccache
+        run: |
+          command -v ccache || brew install ccache
+          ccache --max-size=3G
+          ccache --zero-stats
+
+      - name: Restore compile cache
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
       - name: Configure
         run: |
-          cmake -B build-ios -G Ninja \
+          cmake -S ios -B build-ios -G Ninja \
             -DCMAKE_SYSTEM_NAME=iOS \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
             -DRC_REPO="$PWD" \
             -DRC_OPT=-O1 \
             -DWGPU="$PWD/deps/wgpu" \
@@ -69,6 +86,10 @@ jobs:
         env:
           CMAKE_BUILD_PARALLEL_LEVEL: 2
         run: cmake --build build-ios --config Release
+
+      - name: Compile cache stats
+        if: always()
+        run: ccache --show-stats
 
       - name: Package unsigned ipa
         run: |
