@@ -42,7 +42,7 @@ fi
 # ---------------------------------------------------------------- ffmpeg (Bink only)
 if [ ! -f "$OUT/ffmpeg/lib/libavcodec.a" ]; then
     echo "== ffmpeg (bink demuxer + decoders, aarch64-apple-ios)"
-    [ -d "$SRC/ffmpeg" ] || git clone --depth 1 https://github.com/FFmpeg/FFmpeg "$SRC/ffmpeg"
+    [ -d "$SRC/ffmpeg" ] || git clone --depth 1 -b release/8.0 https://github.com/FFmpeg/FFmpeg "$SRC/ffmpeg"
     cd "$SRC/ffmpeg"
     ./configure \
         --prefix="$OUT/ffmpeg" \
@@ -51,9 +51,9 @@ if [ ! -f "$OUT/ffmpeg/lib/libavcodec.a" ]; then
         --extra-cflags="-arch arm64 -miphoneos-version-min=$MIN_IOS -fembed-bitcode-marker" \
         --extra-ldflags="-arch arm64 -miphoneos-version-min=$MIN_IOS" \
         --enable-static --disable-shared --disable-programs --disable-doc --disable-avdevice \
-        --disable-swscale --disable-swresample --disable-postproc --disable-filters \
+        --disable-swscale --disable-swresample \
         --disable-encoders --disable-muxers --disable-bsfs --disable-parsers \
-        --disable-everything \
+        --disable-everything --disable-autodetect --disable-network \
         --enable-demuxer=bink --enable-protocol=file \
         --enable-decoder=bink,binkaudio_dct,binkaudio_rdft \
         --enable-parser=bink
