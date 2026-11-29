@@ -758,8 +758,8 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     if (hud_scale100 > 100 && sh && prim_count * 3u <= 600u && gamephase_current() == 0) {
         for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
         if (hud_cand && hud_state && (st->rs[27] != 0 || st->rs[14] != 0)) hud_cand = 0;
-        if (hud_cand && hud_budget < prim_count * 3u) hud_cand = 0;
-        if (hud_cand) hud_budget -= prim_count * 3u;
+        if (hud_cand && g_hud_budget < prim_count * 3u) hud_cand = 0;
+        if (hud_cand) g_hud_budget -= prim_count * 3u;
     }
 
     /* textures first: an upload is its own command and must precede the draw */
