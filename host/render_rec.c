@@ -276,6 +276,16 @@ static uint32_t tex_fingerprint(const Texture *t) {
 typedef struct { uint32_t hash, wh; float x, y; } UiTex;
 static UiTex g_ui[UI_TEX_MAX], g_ui_last[UI_TEX_MAX];
 static uint32_t g_ui_n, g_ui_last_n;
+
+/* HUD blocks (RC_HUD_SCALE, see rec_draw_impl): a run of HUD draws that belong together (a caption's
+   lines, a gauge's parts) scaled about one point. The rectangle used is the previous frame's, so every
+   draw of the block sees the same anchor and the layout does not drift from draw to draw. */
+#define HUD_BLOCK_MAX 24
+typedef struct { uint32_t vs, n; float x0, y0, x1, y1; } HudBlock;
+static HudBlock g_hb[HUD_BLOCK_MAX], g_hb_prev[HUD_BLOCK_MAX];
+static uint32_t g_hb_n, g_hb_prev_n;
+static uint32_t g_hud_budget;   /* vertices the HUD may still run on the CPU this frame */
+static int g_hud_log_on;        /* a HUD frame is logged (one every 2 s) */
 static void ui_note(const Texture *t, float x, float y) {
     if (!t->content_hash) return;
     for (uint32_t i = 0; i < g_ui_n; i++) if (g_ui[i].hash == t->content_hash) return;
@@ -284,6 +294,15 @@ static void ui_note(const Texture *t, float x, float y) {
 static void ui_frame_done(uint32_t frame) {
     if (g_cam_seen) memcpy(g_cam_last, g_cam_c, sizeof g_cam_c);
     g_cam_seen = 0;
+    /* HUD blocks: this frame's rectangles are the anchors for the next frame's draws of the same block */
+    memcpy(g_hb_prev, g_hb, sizeof(HudBlock) * g_hb_n);
+    g_hb_prev_n = g_hb_n;
+    g_hb_n = 0;
+    g_hud_budget = 20000;
+    {
+        static uint32_t tick;
+        g_hud_log_on = ((++tick % 60) == 0);
+    }
     {
         static int log = -1;
         if (log < 0) log = getenv("RC_LOG_CAM") != NULL;
@@ -697,54 +716,50 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     }
 #undef IDX
 
-    /* HUD scale (RC_HUD_SCALE=<factor>): in play the game lays its HUD out in screen pixels, so a 2D draw's
-       vertex positions are its rectangle. Scaling that rectangle about a point of its own edges (whichever
-       ones face the nearest screen edge) makes small HUD text and dials bigger without moving them off the
-       screen; the vertex stage applies it (u.hud, render_wgpu.c's hudscale). Menus and cutscene video are
-       not scaled: only the play phase is, and only draws that fit well inside the picture. */
+    /* ---- HUD scale (RC_HUD_SCALE=<factor>) ------------------------------------------------
+       In play the game draws its HUD (minimap, gauges, tutorial captions, in-engine subtitles) with a few
+       2D vertex shaders after the scene: small textured quads, blending and depth writes off. Scaling such
+       a quad about the screen edge its block sits on makes small HUD text readable on a phone without
+       moving anything off the picture. A block is a run of draws of one shader whose rectangles are close
+       together (a caption's lines, a gauge's parts); the rectangle comes from the previous frame, so every
+       draw of a block scales about the same point and the layout cannot drift within a frame.
+       A shader draw's vertices are shader inputs, not screen positions, so a candidate draw runs its
+       vertex shader on the CPU to find its rectangle (hud_budget bounds that work per frame).
+       RC_HUD_GROUP=0 anchors every draw on its own; RC_HUD_STATE=0 keeps draws that blend or write depth;
+       RC_HUD_VS=hex,... picks the shaders (default: the game's 2D overlay ones);
+       RC_LOG_UI=1 logs a HUD frame every 2 s with the block and anchor. */
     extern int gamephase_current(void);   /* host/gamephase.c: 0 play, 1 menu, 2 movie */
-    static int hud_scale100 = -1, log_ui = -1;
+    static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 1, hud_vs_n;
+    static uint32_t hud_vs[8];
     if (hud_scale100 < 0) {
         const char *e = getenv("RC_HUD_SCALE");
         hud_scale100 = e ? (int)(atof(e) * 100.f + 0.5f) : 0;
-        log_ui = getenv("RC_LOG_UI") != NULL;
-    }
-    float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
-    int ui2d = n && vb && (st->vs == 0x1007du || (!(st->vs & 1) && (st->vs & 0xE) == 0x4));
-    if (ui2d) {
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-        for (uint32_t i = 0; i < n; i++) {
-            CVert cv;
-            convert_vertex(vb + (size_t)idx[i] * stride, &L, &cv);
-            if (cv.x < x0) x0 = cv.x;
-            if (cv.y < y0) y0 = cv.y;
-            if (cv.x > x1) x1 = cv.x;
-            if (cv.y > y1) y1 = cv.y;
-        }
-        float bw = x1 - x0, bh = y1 - y0;
-        if (log_ui) {
-            Texture *t = com_data(st->texture[0]);
-            fprintf(stderr, "[ui] #%04u vs %x n %u tex %08x %ux%u bbox %g %g %g %g\n", g_f_drawn - 1, st->vs, n,
-                    t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0, x0, y0, x1, y1);
-        }
-        if (hud_scale100 > 100 && gamephase_current() == 0 && bw > 2 && bh > 2 &&
-            bw * bh < 0.25f * (float)g_tgt_lw * (float)g_tgt_lh &&
-            x0 > -8 && y0 > -8 && x1 < g_tgt_lw + 8 && y1 < g_tgt_lh + 8) {
-            float s = hud_scale100 / 100.f;
-            /* keep the scaled rectangle inside the picture: long lines get less than the full factor */
-            if (bw * s > g_tgt_lw * 0.98f) s = g_tgt_lw * 0.98f / bw;
-            if (bh * s > g_tgt_lh * 0.98f) s = g_tgt_lh * 0.98f / bh;
-            if (s > 1.f) {
-                /* anchor on the edges that face the screen: a top-left dial grows down and right, a
-                   bottom-centre caption upwards, and so on */
-                float ax = (x0 + x1) * 0.5f, ay = (y0 + y1) * 0.5f;
-                if (ax < g_tgt_lw * 0.34f) ax = x0; else if (ax > g_tgt_lw * 0.66f) ax = x1;
-                if (ay < g_tgt_lh * 0.34f) ay = y0; else if (ay > g_tgt_lh * 0.66f) ay = y1;
-                hud_s = s;
-                hud_cx = (ax - (float)st->viewport.x) / (float)(st->viewport.w ? st->viewport.w : g_tgt_lw) * 2.f - 1.f;
-                hud_cy = 1.f - (ay - (float)st->viewport.y) / (float)(st->viewport.h ? st->viewport.h : g_tgt_lh) * 2.f;
+        hud_log = getenv("RC_LOG_UI") != NULL;
+        if (getenv("RC_HUD_GROUP")) hud_group = atoi(getenv("RC_HUD_GROUP"));
+        if (getenv("RC_HUD_STATE")) hud_state = atoi(getenv("RC_HUD_STATE"));
+        static const uint32_t def[] = { 0x1007du, 0x10083u, 0x10089u, 0x10095u };
+        for (int i = 0; i < 4; i++) hud_vs[hud_vs_n++] = def[i];
+        if ((e = getenv("RC_HUD_VS")) != NULL) {
+            hud_vs_n = 0;
+            while (*e && hud_vs_n < 8) {
+                char *end;
+                uint32_t v = (uint32_t)strtoul(e, &end, 16);
+                if (end == e) break;
+                hud_vs[hud_vs_n++] = v;
+                e = end;
+                while (*e == ',' || *e == ' ') e++;
             }
         }
+        fprintf(stderr, "[hud] scale %.2f, group %d, state %d, %d shaders\n",
+                hud_scale100 / 100.f, hud_group, hud_state, hud_vs_n);
+    }
+    float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
+    int hud_cand = 0;
+    if (hud_scale100 > 100 && sh && prim_count * 3u <= 600u && gamephase_current() == 0) {
+        for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
+        if (hud_cand && hud_state && (st->rs[27] != 0 || st->rs[14] != 0)) hud_cand = 0;
+        if (hud_cand && hud_budget < prim_count * 3u) hud_cand = 0;
+        if (hud_cand) hud_budget -= prim_count * 3u;
     }
 
     /* textures first: an upload is its own command and must precede the draw */
@@ -761,8 +776,8 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         cpu_vs = getenv("RC_CPU_VS") && atoi(getenv("RC_CPU_VS"));
         if (cpu_vs) fprintf(stderr, "[render] vertex shaders run on the CPU (RC_CPU_VS)\n");
     }
-    int gpu_in = sh && !cpu_vs && !(g_snap_detail && st->vs == g_trace_vs) ? vs_gpu_inputs(sh) : -1;
-    if (sh && gpu_in < 0 && !cpu_vs) {   /* log each shader that stays on the CPU once */
+    int gpu_in = sh && !cpu_vs && !hud_cand && !(g_snap_detail && st->vs == g_trace_vs) ? vs_gpu_inputs(sh) : -1;
+    if (sh && gpu_in < 0 && !cpu_vs && !hud_cand) {   /* log each shader that stays on the CPU once */
         static uint32_t logged[64]; static int nlogged;
         int seen = 0;
         for (int i = 0; i < nlogged; i++) seen |= logged[i] == st->vs;
@@ -894,6 +909,82 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     } else {
         for (uint32_t i = 0; i < nv; i++) convert_vertex(vb + (size_t)(nidx ? lo + i : idx[i]) * stride, &L, &cv[i]);
         if (nidx) { uint32_t *o = (uint32_t *)(cv + nv); for (uint32_t i = 0; i < n; i++) o[i] = idx[i] - lo; }
+    }
+
+    /* where this HUD draw lands on the picture, then scale it about its block */
+    if (hud_cand) {
+        const float vw = (float)(st->viewport.w ? st->viewport.w : g_tgt_lw);
+        const float vh = (float)(st->viewport.h ? st->viewport.h : g_tgt_lh);
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        int ok = 0;
+        for (uint32_t i = 0; i < n; i++) {
+            const CVert *v = &cv[i];
+            if (!(v->w > 0.f) || !isfinite(v->x) || !isfinite(v->y)) continue;
+            float px = (v->x / v->w * 0.5f + 0.5f) * vw + (float)st->viewport.x;
+            float py = (0.5f - v->y / v->w * 0.5f) * vh + (float)st->viewport.y;
+            if (px < x0) x0 = px;
+            if (px > x1) x1 = px;
+            if (py < y0) y0 = py;
+            if (py > y1) y1 = py;
+            ok = 1;
+        }
+        if (ok && x1 - x0 > 0.5f && y1 - y0 > 0.5f) {
+            const HudBlock *ab = NULL;
+            if (hud_group) {
+                HudBlock *b = NULL;
+                float bd = 1e9f;
+                for (uint32_t i = 0; i < g_hb_n; i++) {   /* the block this draw continues */
+                    HudBlock *t = &g_hb[i];
+                    if (t->vs != st->vs) continue;
+                    float dx = (t->x0 + t->x1 - x0 - x1) * 0.5f, dy = (t->y0 + t->y1 - y0 - y1) * 0.5f;
+                    float d = dx * dx + dy * dy;
+                    if (d < bd && fabsf(dx) < 200.f && fabsf(dy) < 60.f) { bd = d; b = t; }
+                }
+                if (!b && g_hb_n < HUD_BLOCK_MAX) {
+                    b = &g_hb[g_hb_n++];
+                    b->vs = st->vs; b->n = 0; b->x0 = x0; b->y0 = y0; b->x1 = x1; b->y1 = y1;
+                }
+                if (b) {
+                    b->n++;
+                    if (x0 < b->x0) b->x0 = x0;
+                    if (y0 < b->y0) b->y0 = y0;
+                    if (x1 > b->x1) b->x1 = x1;
+                    if (y1 > b->y1) b->y1 = y1;
+                }
+                bd = 1e9f;
+                for (uint32_t i = 0; i < g_hb_prev_n; i++) {   /* the same block last frame: one anchor for all of it */
+                    const HudBlock *t = &g_hb_prev[i];
+                    if (t->vs != st->vs) continue;
+                    float dx = (t->x0 + t->x1 - x0 - x1) * 0.5f, dy = (t->y0 + t->y1 - y0 - y1) * 0.5f;
+                    float d = dx * dx + dy * dy;
+                    if (d < bd && fabsf(dx) < 250.f && fabsf(dy) < 70.f) { bd = d; ab = t; }
+                }
+                if (!ab) ab = b;
+            }
+            HudBlock own = { st->vs, 1, x0, y0, x1, y1 };
+            if (!ab) ab = &own;
+            float ccx = (ab->x0 + ab->x1) * 0.5f, ccy = (ab->y0 + ab->y1) * 0.5f;
+            /* anchor on the edges that face the screen: a top-left dial grows down and right, a centred
+               caption stays centred, a caption above the bottom edge grows upwards */
+            float ax = ccx < vw * 0.32f ? ab->x0 : ccx > vw * 0.68f ? ab->x1 : ccx;
+            float ay = ccy < vh * 0.30f ? ab->y0 : ccy > vh * 0.55f ? ab->y1 : ab->y0;
+            float s = hud_scale100 / 100.f;
+            if (ab->x0 < ax) s = fminf(s, (ax - 2.f) / (ax - ab->x0));
+            if (ab->x1 > ax) s = fminf(s, (vw - 2.f - ax) / (ab->x1 - ax));
+            if (ab->y0 < ay) s = fminf(s, (ay - 2.f) / (ay - ab->y0));
+            if (ab->y1 > ay) s = fminf(s, (vh - 2.f - ay) / (ab->y1 - ay));
+            if (s > 1.f) {
+                hud_s = s;
+                hud_cx = (ax - (float)st->viewport.x) / vw * 2.f - 1.f;
+                hud_cy = 1.f - (ay - (float)st->viewport.y) / vh * 2.f;
+                if (hud_log && g_hud_log_on) {
+                    Texture *t = com_data(st->texture[0]);
+                    fprintf(stderr, "[hud] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f block %.0f,%.0f-%.0f,%.0f anchor %.0f,%.0f scale %.2f\n",
+                            g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                            x0, y0, x1, y1, ab->x0, ab->y0, ab->x1, ab->y1, ax, ay, s);
+                }
+            }
+        }
     }
     free(idx);
 
