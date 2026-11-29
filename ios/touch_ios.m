@@ -10,6 +10,7 @@
  */
 #import "ios.h"
 #include <math.h>
+#include <unistd.h>
 
 void input_key_hid(int usage, int down);
 void input_mouse_button(int b, int down);
@@ -23,6 +24,32 @@ enum { HID_A = 4, HID_C = 6, HID_D = 7, HID_E = 8, HID_R = 21, HID_S = 22, HID_W
        HID_ESC = 41, HID_SPACE = 44 };
 
 static BOOL g_physical_pad;
+
+/* Typing into the game. The profile-name field reads the keyboard through GetKeyboardState/ToAsciiEx
+ * (host/user32.c) and DirectInput, so pressing the matching HID usage is all a character needs. Upper
+ * case comes out of ToAsciiEx either way: VK 'A'..'Z' map to themselves. */
+static int hid_usage_for(char c) {
+    if (c >= 'a' && c <= 'z') return HID_A + (c - 'a');
+    if (c >= 'A' && c <= 'Z') return HID_A + (c - 'A');
+    if (c >= '1' && c <= '9') return 30 + (c - '1');
+    if (c == '0') return 39;
+    if (c == ' ') return HID_SPACE;
+    if (c == '-') return 45;
+    if (c == '.') return 55;
+    return 0;
+}
+
+/* A press the game can see: it polls the keyboard once per frame, so hold each key a few frames. */
+static void type_text(NSString *text) {
+    for (NSUInteger i = 0; i < text.length; i++) {
+        int u = hid_usage_for((char)[text characterAtIndex:i]);
+        if (!u) continue;
+        input_key_hid(u, 1);
+        usleep(80 * 1000);
+        input_key_hid(u, 0);
+        usleep(80 * 1000);
+    }
+}
 
 /* ------------------------------------------------------------------ button */
 
@@ -82,7 +109,7 @@ static BOOL g_physical_pad;
 
 @implementation RCStickView {
     CGFloat _radius;
-    UILabel *_knobView;
+    UIView *_knobView;
     int _sent;   /* bit 0 up, 1 down, 2 left, 3 right */
 }
 - (instancetype)initWithFrame:(CGRect)f {
@@ -95,9 +122,11 @@ static BOOL g_physical_pad;
         self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
         self.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.22];
         CGFloat k = _radius * 0.62;
-        _knobView = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, k, k)];
+        /* a plain UIView, not a UILabel: UILabel's private layer drops cornerRadius and draws a square */
+        _knobView = [[UIView alloc] initWithFrame:CGRectMake(0, 0, k, k)];
         _knobView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
         _knobView.layer.cornerRadius = k / 2;
+        _knobView.layer.masksToBounds = YES;
         _knobView.userInteractionEnabled = NO;
         [self addSubview:_knobView];
         [self moveKnob:CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f))];
@@ -203,6 +232,7 @@ static BOOL g_physical_pad;
     RCStickView *_stick;
     NSArray<RCButton *> *_buttons;
     RCButton *_skip;
+    UIButton *_type;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
@@ -227,6 +257,18 @@ static BOOL g_physical_pad;
         _skip.hid = HID_ESC;
         [self addSubview:_skip];
 
+        /* text entry: the game has no on-screen keyboard of its own */
+        _type = [UIButton buttonWithType:UIButtonTypeSystem];
+        _type.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.35];
+        _type.layer.cornerRadius = 26;
+        _type.layer.borderWidth = 1.5;
+        _type.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.55].CGColor;
+        [_type setTitle:@"ABC" forState:UIControlStateNormal];
+        [_type setTitleColor:[UIColor colorWithWhite:1 alpha:0.9] forState:UIControlStateNormal];
+        _type.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+        [_type addTarget:self action:@selector(promptText) forControlEvents:UIControlEventTouchUpInside];
+        [self addSubview:_type];
+
         _stick = [[RCStickView alloc] initWithFrame:CGRectMake(0, 0, 210, 210)];
         [self addSubview:_stick];
         [self layoutSubviews];
@@ -247,6 +289,27 @@ static BOOL g_physical_pad;
         _buttons[i].frame = CGRectMake(c.x + cos(a) * rr - d / 2, c.y + sin(a) * rr - d / 2, d, d);
     }
     _skip.frame = CGRectMake(w - 76, 24, 52, 52);
+    _type.frame = CGRectMake(w - 144, 24, 52, 52);
+}
+- (void)promptText {
+    UIViewController *root = ios_root_vc();
+    if (!root) return;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Type into the game"
+                                                              message:@"Profile name, codes, ..."
+                                                       preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.placeholder = @"Prince";
+    }];
+    [a addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    __weak UIAlertController *weak_alert = a;
+    [a addAction:[UIAlertAction actionWithTitle:@"Type" style:UIAlertActionStyleDefault handler:^(UIAlertAction *act) {
+        NSString *s = weak_alert.textFields.firstObject.text;
+        if (!s.length) return;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ type_text(s); });
+    }]];
+    [root presentViewController:a animated:YES completion:nil];
 }
 @end
 

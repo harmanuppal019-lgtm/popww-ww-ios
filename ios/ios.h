@@ -7,5 +7,6 @@ const char *ios_game_dir(void);         /* <Documents>/game, created on first ru
 void ios_controllers_start(void);       /* window_ios.m: MFi pads -> input_gamepad() */
 void ios_touch_install(UIView *parent); /* touch_ios.m */
 void ios_touch_set_physical(int connected);
+UIViewController *ios_root_vc(void);    /* window_ios.m */
 
 #endif

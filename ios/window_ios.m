@@ -82,6 +82,9 @@ void ios_window_setup(void) {
     ios_touch_install(g_metal_view);
 }
 
+/* The overlay needs a view controller to present the keyboard alert from. */
+UIViewController *ios_root_vc(void) { return g_ui_window.rootViewController; }
+
 /* host/window.c API. The layer already exists by the time the game starts, so this only checks it. */
 int window_create(const char *title) {
     (void)title;
