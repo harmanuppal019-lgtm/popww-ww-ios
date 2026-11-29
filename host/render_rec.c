@@ -298,7 +298,15 @@ static void ui_frame_done(uint32_t frame) {
     memcpy(g_hb_prev, g_hb, sizeof(HudBlock) * g_hb_n);
     g_hb_prev_n = g_hb_n;
     g_hb_n = 0;
-    g_hud_budget = 20000;
+    {   /* RC_HUD_BUDGET: vertices the HUD may run through the CPU vertex shader per frame */
+        static uint32_t cap;
+        if (!cap) {
+            const char *e = getenv("RC_HUD_BUDGET");
+            cap = e ? (uint32_t)strtoul(e, NULL, 10) : 20000u;
+            if (!cap) cap = 20000u;
+        }
+        g_hud_budget = cap;
+    }
     {
         static uint32_t tick;
         g_hud_log_on = ((++tick % 60) == 0);
@@ -729,14 +737,21 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
        RC_HUD_VS=hex,... picks the shaders (default: the game's 2D overlay ones);
        RC_LOG_UI=1 logs a HUD frame every 2 s with the block and anchor. */
     extern int gamephase_current(void);   /* host/gamephase.c: 0 play, 1 menu, 2 movie */
-    static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 1, hud_vs_n;
+    static int hud_scale100 = -1, hud_log = -1, hud_group = 1, hud_state = 0, hud_vs_n, hud_log_all;
+    static long hud_prims = 600;              /* RC_HUD_PRIMS: skip candidate draws above this many vertices */
+    static unsigned hud_phases = 1u;          /* RC_HUD_PHASE: bitmask of game phases the HUD is scaled in (bit 0 = play) */
+    static float hud_ancx = 0.45f;            /* RC_HUD_ANCHOR: how far in from an edge a block still anchors on that edge */
     static uint32_t hud_vs[8];
     if (hud_scale100 < 0) {
         const char *e = getenv("RC_HUD_SCALE");
-        hud_scale100 = e ? (int)(atof(e) * 100.f + 0.5f) : 0;
+        hud_scale100 = e ? (int)(atof(e) * 100.f + 0.5f) : 150;
         hud_log = getenv("RC_LOG_UI") != NULL;
         if (getenv("RC_HUD_GROUP")) hud_group = atoi(getenv("RC_HUD_GROUP"));
         if (getenv("RC_HUD_STATE")) hud_state = atoi(getenv("RC_HUD_STATE"));
+        if ((e = getenv("RC_HUD_PRIMS")) != NULL) hud_prims = atol(e);
+        if ((e = getenv("RC_HUD_PHASE")) != NULL) hud_phases = (unsigned)strtoul(e, NULL, 0);
+        if ((e = getenv("RC_HUD_ANCHOR")) != NULL) { float a = 0.f; if (sscanf(e, "%f", &a) == 1 && a > 0.f && a < 1.f) hud_ancx = a; }
+        hud_log_all = getenv("RC_HUD_LOG_ALL") != NULL;
         static const uint32_t def[] = { 0x1007du, 0x10083u, 0x10089u, 0x10095u };
         for (int i = 0; i < 4; i++) hud_vs[hud_vs_n++] = def[i];
         if ((e = getenv("RC_HUD_VS")) != NULL) {
@@ -750,16 +765,20 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                 while (*e == ',' || *e == ' ') e++;
             }
         }
-        fprintf(stderr, "[hud] scale %.2f, group %d, state %d, %d shaders\n",
-                hud_scale100 / 100.f, hud_group, hud_state, hud_vs_n);
+        fprintf(stderr, "[hud] scale %.2f, group %d, state %d, %d shaders, prims %ld, phases %#x\n",
+                hud_scale100 / 100.f, hud_group, hud_state, hud_vs_n, hud_prims, hud_phases);
     }
     float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
     int hud_cand = 0;
-    if (hud_scale100 > 100 && sh && prim_count * 3u <= 600u && gamephase_current() == 0) {
-        for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
-        if (hud_cand && hud_state && (st->rs[27] != 0 || st->rs[14] != 0)) hud_cand = 0;
-        if (hud_cand && g_hud_budget < prim_count * 3u) hud_cand = 0;
-        if (hud_cand) g_hud_budget -= prim_count * 3u;
+    if (hud_scale100 > 100 && sh) {
+        int ph = gamephase_current();
+        int ph_ok = ph >= 0 && ph < 32 && ((hud_phases >> ph) & 1u);
+        if (ph_ok && (hud_prims <= 0 || prim_count * 3u <= (uint32_t)hud_prims)) {
+            for (int i = 0; i < hud_vs_n; i++) if (hud_vs[i] == st->vs) { hud_cand = 1; break; }
+            if (hud_cand && hud_state && (st->rs[27] != 0 || st->rs[14] != 0)) hud_cand = 0;
+            if (hud_cand && g_hud_budget < prim_count * 3u) hud_cand = 0;
+            if (hud_cand) g_hud_budget -= prim_count * 3u;
+        }
     }
 
     /* textures first: an upload is its own command and must precede the draw */
@@ -966,7 +985,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
             float ccx = (ab->x0 + ab->x1) * 0.5f, ccy = (ab->y0 + ab->y1) * 0.5f;
             /* anchor on the edges that face the screen: a top-left dial grows down and right, a centred
                caption stays centred, a caption above the bottom edge grows upwards */
-            float ax = ccx < vw * 0.32f ? ab->x0 : ccx > vw * 0.68f ? ab->x1 : ccx;
+            float ax = ccx < vw * hud_ancx ? ab->x0 : ccx > vw * (1.f - hud_ancx) ? ab->x1 : ccx;
             float ay = ccy < vh * 0.30f ? ab->y0 : ccy > vh * 0.55f ? ab->y1 : ab->y0;
             float s = hud_scale100 / 100.f;
             if (ab->x0 < ax) s = fminf(s, (ax - 2.f) / (ax - ab->x0));
@@ -977,12 +996,12 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                 hud_s = s;
                 hud_cx = (ax - (float)st->viewport.x) / vw * 2.f - 1.f;
                 hud_cy = 1.f - (ay - (float)st->viewport.y) / vh * 2.f;
-                if (hud_log && g_hud_log_on) {
-                    Texture *t = com_data(st->texture[0]);
-                    fprintf(stderr, "[hud] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f block %.0f,%.0f-%.0f,%.0f anchor %.0f,%.0f scale %.2f\n",
-                            g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
-                            x0, y0, x1, y1, ab->x0, ab->y0, ab->x1, ab->y1, ax, ay, s);
-                }
+            }
+            if (hud_log && g_hud_log_on && (s > 1.f || hud_log_all)) {
+                Texture *t = com_data(st->texture[0]);
+                fprintf(stderr, "[hud] #%04u vs %x n %u tex %08x %ux%u draw %.0f,%.0f-%.0f,%.0f block %.0f,%.0f-%.0f,%.0f anchor %.0f,%.0f scale %.2f%s\n",
+                        g_f_drawn - 1, st->vs, n, t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0,
+                        x0, y0, x1, y1, ab->x0, ab->y0, ab->x1, ab->y1, ax, ay, s, s > 1.f ? "" : " (not scaled)");
             }
         }
     }
