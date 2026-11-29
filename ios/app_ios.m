@@ -11,6 +11,7 @@
  */
 #import "ios.h"
 #import <AVFoundation/AVFoundation.h>
+#include <os/proc.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -70,6 +71,11 @@ static void setup_audio_session(void) {
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     redirect_log();
     load_env_file();
+    /* the number that decides whether ios will kill us under asset load: how much this app may
+     * still allocate. Without the increased-memory-limit entitlement this is roughly 1.5-2 GB. */
+    fprintf(stderr, "[mem] physical %llu MB, available to this app %llu MB\n",
+            [NSProcessInfo processInfo].physicalMemory >> 20,
+            (unsigned long long)(os_proc_available_memory() >> 20));
     setup_audio_session();
     ios_window_setup();
     ios_controllers_start();

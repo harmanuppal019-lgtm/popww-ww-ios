@@ -142,8 +142,7 @@ void ios_controllers_start(void) {
                 usingBlock:^(NSNotification *n) {
                     GCController *c = n.object;
                     [g_pads addObject:c];
-                    c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, GCControllerButtonInput *btn,
-                                                              float value, BOOL pressed) { pad_report(c); };
+                    c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, GCControllerElement *el) { (void)gp; (void)el; pad_report(c); };
                     fprintf(stderr, "controller: %s\n", [[c vendorName] UTF8String]);
                     pad_report(c);
                     ios_touch_set_physical(1);
@@ -158,8 +157,7 @@ void ios_controllers_start(void) {
     if (GCController.controllers.count > 0) {
         for (GCController *c in GCController.controllers) {
             [g_pads addObject:c];
-            c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, GCControllerButtonInput *btn,
-                                                      float value, BOOL pressed) { pad_report(c); };
+            c.extendedGamepad.valueChangedHandler = ^(GCExtendedGamepad *gp, GCControllerElement *el) { (void)gp; (void)el; pad_report(c); };
         }
         ios_touch_set_physical(1);
     }
