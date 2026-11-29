@@ -10,6 +10,7 @@
  *   - Documents/env.txt sets RC_* variables one per line, e.g. RC_LOG_IMPORTS=1
  */
 #import "ios.h"
+#import <AVFoundation/AVFoundation.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,19 @@ static void load_env_file(void) {
     fclose(f);
 }
 
+/* host/dsound.c renders through AudioQueue, and an AudioQueue does not start until the app has an
+ * audio session. Playback (rather than Ambient) keeps sound coming with the ringer switch on silent,
+ * which is what we want while debugging audio. */
+static void setup_audio_session(void) {
+    AVAudioSession *s = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    if (![s setCategory:AVAudioSessionCategoryPlayback error:&err])
+        fprintf(stderr, "[audio] category: %s\n", [[err description] UTF8String]);
+    [s setPreferredSampleRate:44100 error:NULL];
+    if (![s setActive:YES error:&err])
+        fprintf(stderr, "[audio] activate: %s\n", [[err description] UTF8String]);
+}
+
 @interface RCAppDelegate : UIResponder <UIApplicationDelegate>
 @end
 
@@ -56,6 +70,7 @@ static void load_env_file(void) {
 - (BOOL)application:(UIApplication *)app didFinishLaunchingWithOptions:(NSDictionary *)opts {
     redirect_log();
     load_env_file();
+    setup_audio_session();
     ios_window_setup();
     ios_controllers_start();
     static char arg0[] = "popww";
