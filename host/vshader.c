@@ -514,7 +514,7 @@ char *vs_to_wgsl(Shader *sh) {
         }
         put(&b, "  }\n");
     }
-    put(&b, "  var o: VO;\n  var q = opos;\n  q.x = q.x + q.w / u.vp.z;\n  q.y = q.y - q.w / u.vp.w;\n  o.pos = q;\n"
+    put(&b, "  var o: VO;\n  var q = opos;\n  q.x = q.x + q.w / u.vp.z;\n  q.y = q.y - q.w / u.vp.w;\n  o.pos = hudscale(q);\n"
             "  o.diffuse = saturate(od0);\n  o.specular = saturate(od1);\n"
             "  o.tc0 = ot0; o.tc1 = ot1; o.tc2 = ot2; o.tc3 = ot3;\n  return o;\n}\n");
     return b.s;

@@ -24,7 +24,8 @@ typedef struct {
     float psc[8][4];
     float bem[4][4];
     float bel[4][4];
-} Uniforms;   /* 416 bytes */
+    float hud[4];             /* HUD scale: x = factor (0: off), y/z = the anchor in clip space */
+} Uniforms;   /* 496 bytes */
 
 /* vs: a vertex shader handle when the shader runs on the GPU (0: vertices arrive as CVert) */
 /* sten: bit 0 STENCILENABLE, func << 4, fail << 8, zfail << 12, pass << 16, two-sided << 20, CCW func << 24

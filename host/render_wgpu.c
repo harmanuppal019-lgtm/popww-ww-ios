@@ -51,6 +51,7 @@ static const char *WGSL_COMMON =
 "  psc: array<vec4<f32>, 8>,   // pixel shader constants c0-c7\n"
 "  bem: array<vec4<f32>, 4>,   // bump-environment matrices per stage (00, 01, 10, 11)\n"
 "  bel: array<vec4<f32>, 4>,   // bump luminance scale, offset per stage\n"
+"  hud: vec4<f32>,             // HUD scale: x factor (0 = off), yz anchor in clip space\n"
 "};\n"
 "@group(0) @binding(0) var<uniform> u: U;\n"
 "@group(1) @binding(0) var tex0: texture_2d<f32>;\n"
@@ -66,19 +67,24 @@ static const char *WGSL_COMMON =
 "struct VO { @builtin(position) pos: vec4<f32>, @location(0) diffuse: vec4<f32>, @location(1) specular: vec4<f32>,\n"
 "            @location(2) tc0: vec4<f32>, @location(3) tc1: vec4<f32>, @location(4) tc2: vec4<f32>, @location(5) tc3: vec4<f32> };\n"
 "fn d3dcolor(c: u32) -> vec4<f32> { return unpack4x8unorm(c).zyxw; }\n"
+"fn hudscale(p: vec4<f32>) -> vec4<f32> {\n"
+"  if (u.hud.x <= 0.0) { return p; }\n"
+"  let a = vec2<f32>(u.hud.y, u.hud.z) * p.w;\n"
+"  return vec4<f32>(a.x + (p.x - a.x) * u.hud.x, a.y + (p.y - a.y) * u.hud.x, p.z, p.w);\n"
+"}\n"
 "@vertex fn vs(v: VI) -> VO {\n"
 "  var o: VO;\n"
 "  if (u.flags.x == 1u) {\n"
 "    let w = select(1.0 / v.pos.w, 1.0, v.pos.w == 0.0);\n"
 "    let nx = (v.pos.x + 0.5 - u.vp.x) / u.vp.z * 2.0 - 1.0;\n"
 "    let ny = 1.0 - (v.pos.y + 0.5 - u.vp.y) / u.vp.w * 2.0;\n"
-"    o.pos = vec4<f32>(nx * w, ny * w, v.pos.z * w, w);\n"
+"    o.pos = hudscale(vec4<f32>(nx * w, ny * w, v.pos.z * w, w));\n"
 "  } else {\n"
 "    var p = u.mvp * vec4<f32>(v.pos.xyz, 1.0);\n"
 "    if (u.flags.x == 2u) { p = v.pos; }   // vertex shader output: already in clip space\n"
 "    p.x = p.x + p.w / u.vp.z;\n"
 "    p.y = p.y - p.w / u.vp.w;\n"
-"    o.pos = p;\n"
+"    o.pos = hudscale(p);\n"
 "  }\n"
 "  o.diffuse = d3dcolor(v.diffuse);\n"
 "  if (u.flags.w == 1u) { o.diffuse = clamp(o.diffuse * u.mat_diffuse + u.ambient, vec4<f32>(0.0), vec4<f32>(1.0)); }\n"
@@ -2142,7 +2148,7 @@ static void exec_draw(const CmdDraw *c) {
         if (c->capture_index >= lo && c->capture_index <= hi) {
             extern char g_user_root[];
             char dir[1100], path[1200];
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__APPLE__)
             snprintf(dir, sizeof dir, "%s/cap", g_user_root);
 #else
             snprintf(dir, sizeof dir, "/tmp/rc_cap");

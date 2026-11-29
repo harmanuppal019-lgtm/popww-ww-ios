@@ -697,6 +697,56 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
     }
 #undef IDX
 
+    /* HUD scale (RC_HUD_SCALE=<factor>): in play the game lays its HUD out in screen pixels, so a 2D draw's
+       vertex positions are its rectangle. Scaling that rectangle about a point of its own edges (whichever
+       ones face the nearest screen edge) makes small HUD text and dials bigger without moving them off the
+       screen; the vertex stage applies it (u.hud, render_wgpu.c's hudscale). Menus and cutscene video are
+       not scaled: only the play phase is, and only draws that fit well inside the picture. */
+    extern int gamephase_current(void);   /* host/gamephase.c: 0 play, 1 menu, 2 movie */
+    static int hud_scale100 = -1, log_ui = -1;
+    if (hud_scale100 < 0) {
+        const char *e = getenv("RC_HUD_SCALE");
+        hud_scale100 = e ? (int)(atof(e) * 100.f + 0.5f) : 0;
+        log_ui = getenv("RC_LOG_UI") != NULL;
+    }
+    float hud_s = 0.f, hud_cx = 0.f, hud_cy = 0.f;
+    int ui2d = n && vb && (st->vs == 0x1007du || (!(st->vs & 1) && (st->vs & 0xE) == 0x4));
+    if (ui2d) {
+        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
+        for (uint32_t i = 0; i < n; i++) {
+            CVert cv;
+            convert_vertex(vb + (size_t)idx[i] * stride, &L, &cv);
+            if (cv.x < x0) x0 = cv.x;
+            if (cv.y < y0) y0 = cv.y;
+            if (cv.x > x1) x1 = cv.x;
+            if (cv.y > y1) y1 = cv.y;
+        }
+        float bw = x1 - x0, bh = y1 - y0;
+        if (log_ui) {
+            Texture *t = com_data(st->texture[0]);
+            fprintf(stderr, "[ui] #%04u vs %x n %u tex %08x %ux%u bbox %g %g %g %g\n", g_f_drawn - 1, st->vs, n,
+                    t ? t->content_hash : 0, t ? t->lw[0] : 0, t ? t->lh[0] : 0, x0, y0, x1, y1);
+        }
+        if (hud_scale100 > 100 && gamephase_current() == 0 && bw > 2 && bh > 2 &&
+            bw * bh < 0.25f * (float)g_tgt_lw * (float)g_tgt_lh &&
+            x0 > -8 && y0 > -8 && x1 < g_tgt_lw + 8 && y1 < g_tgt_lh + 8) {
+            float s = hud_scale100 / 100.f;
+            /* keep the scaled rectangle inside the picture: long lines get less than the full factor */
+            if (bw * s > g_tgt_lw * 0.98f) s = g_tgt_lw * 0.98f / bw;
+            if (bh * s > g_tgt_lh * 0.98f) s = g_tgt_lh * 0.98f / bh;
+            if (s > 1.f) {
+                /* anchor on the edges that face the screen: a top-left dial grows down and right, a
+                   bottom-centre caption upwards, and so on */
+                float ax = (x0 + x1) * 0.5f, ay = (y0 + y1) * 0.5f;
+                if (ax < g_tgt_lw * 0.34f) ax = x0; else if (ax > g_tgt_lw * 0.66f) ax = x1;
+                if (ay < g_tgt_lh * 0.34f) ay = y0; else if (ay > g_tgt_lh * 0.66f) ay = y1;
+                hud_s = s;
+                hud_cx = (ax - (float)st->viewport.x) / (float)(st->viewport.w ? st->viewport.w : g_tgt_lw) * 2.f - 1.f;
+                hud_cy = 1.f - (ay - (float)st->viewport.y) / (float)(st->viewport.h ? st->viewport.h : g_tgt_lh) * 2.f;
+            }
+        }
+    }
+
     /* textures first: an upload is its own command and must precede the draw */
     for (int s = 0; s < 4; s++) {
         Texture *t = com_data(st->texture[s]);
@@ -866,6 +916,7 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
         mat_mul(st->transform[256], st->transform[2], wv);    /* WORLD * VIEW */
         mat_mul(wv, st->transform[3], u->mvp);                /* * PROJECTION */
     }
+    u->hud[0] = hud_s; u->hud[1] = hud_cx; u->hud[2] = hud_cy; u->hud[3] = 0.f;
     u->vp[0] = (float)st->viewport.x; u->vp[1] = (float)st->viewport.y;
     u->vp[2] = (float)(st->viewport.w ? st->viewport.w : g_tgt_lw);
     u->vp[3] = (float)(st->viewport.h ? st->viewport.h : g_tgt_lh);
