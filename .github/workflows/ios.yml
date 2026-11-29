@@ -1,0 +1,66 @@
+name: ios
+
+# Builds an unsigned arm64 .ipa on a macOS runner. Sign and install it on Windows with Sideloadly
+# (or reuse the same Apple ID there); the binary itself is produced here.
+on:
+  push:
+    paths:
+      - "ios/**"
+      - "host/**"
+      - "runtime/**"
+      - "out_all/**"
+      - "out_upx/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      # wgpu-native + FFmpeg are expensive (Rust + FFmpeg builds): cache them by script hash
+      - name: Restore native dependencies
+        id: deps
+        uses: actions/cache@v4
+        with:
+          path: deps
+          key: deps-ios-${{ hashFiles('ios/build_deps.sh') }}
+
+      - name: Build native dependencies
+        if: steps.deps.outputs.cache-hit != 'true'
+        run: |
+          chmod +x ios/build_deps.sh
+          ./ios/build_deps.sh deps
+
+      - name: Configure
+        run: |
+          cmake -B build-ios -G Xcode \
+            -DCMAKE_SYSTEM_NAME=iOS \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DRC_REPO="$PWD" \
+            -DWGPU="$PWD/deps/wgpu" \
+            -DFFMPEG="$PWD/deps/ffmpeg"
+
+      - name: Build
+        run: cmake --build build-ios --config Release -- -quiet
+
+      - name: Package unsigned ipa
+        run: |
+          mkdir -p Payload
+          cp -R build-ios/Release-iphoneos/POPWW.app Payload/
+          # no game data in the bundle: it is copied into Documents/game on the device
+          rm -rf Payload/POPWW.app/game
+          zip -qry POPWW-unsigned.ipa Payload
+          ls -lh POPWW-unsigned.ipa
+
+      # the device console log of the last run, if the app wrote one into the workspace
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: POPWW-ipa
+          path: POPWW-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14

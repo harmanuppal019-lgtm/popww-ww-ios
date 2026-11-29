@@ -174,6 +174,9 @@ static void *game_main(void *arg) {
 #include <SDL.h>   /* renames main to SDL_main, which SDLActivity calls */
 const char *android_game_dir(void);   /* android/host/window_android.c */
 #endif
+#ifdef RC_IOS
+const char *ios_game_dir(void);       /* ios/window_ios.m */
+#endif
 
 int main(int argc, char **argv) {
 #if defined(__EMSCRIPTEN__) && !defined(RC_NODE_BUILD)
@@ -183,6 +186,9 @@ int main(int argc, char **argv) {
     const char *game = argc > 1 ? argv[1] : "game";
 #ifdef __ANDROID__
     if (argc <= 1 && !(game = android_game_dir())) return 1;   /* app-specific storage: .../files/game */
+#endif
+#ifdef RC_IOS
+    if (argc <= 1 && !(game = ios_game_dir())) return 1;       /* Documents/game */
 #endif
     if (!realpath(game, g_game_root)) { perror(game); return 1; }
     /* RC_USERDATA: another folder for saves and settings (e.g. a fresh copy per test run) */
@@ -257,7 +263,13 @@ int main(int argc, char **argv) {
     /* Recompiled code nests one host frame per guest call, so give the game a generous host stack. */
     pthread_attr_t at;
     pthread_attr_init(&at);
+#ifdef RC_IOS
+    /* iOS caps secondary thread stacks well below the desktop build's 256 MB (they are reserved, not
+       committed, but the kernel still refuses sizes this large); 64 MB is several times what it needs. */
+    pthread_attr_setstacksize(&at, 64u << 20);
+#else
     pthread_attr_setstacksize(&at, 256u << 20);
+#endif
     pthread_t th;
     pthread_create(&th, &at, game_main, NULL);
     if (getenv("RC_POLL_ADDR")) { pthread_t pt; pthread_create(&pt, NULL, poller, (void *)(uintptr_t)strtoul(getenv("RC_POLL_ADDR"), NULL, 16)); }

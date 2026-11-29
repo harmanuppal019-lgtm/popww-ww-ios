@@ -1,0 +1,265 @@
+/* On-screen controls for iOS: a virtual stick (WASD), a look/click area, and the action buttons the
+ * PC version's default controls use. Everything goes through the same host entry points the desktop
+ * window uses, so the game cannot tell the difference between this and a keyboard and mouse.
+ *
+ * The layout follows a controller: left thumb = movement, right thumb = camera, buttons under the
+ * right thumb. In menus a tap steers the game's own cursor there and clicks (host/gamephase.c), so
+ * menus need no buttons at all.
+ *
+ * A connected MFi controller hides the overlay; touching the screen brings it back.
+ */
+#import "ios.h"
+#include <math.h>
+
+void input_key_hid(int usage, int down);
+void input_mouse_button(int b, int down);
+void dinput_mouse_move(int dx, int dy);
+void gamephase_menu_tap(float nx, float ny);
+int  gamephase_current(void);
+void bink_skip(void);
+
+/* USB HID usages (= SDL scancodes), as in the Android overlay */
+enum { HID_A = 4, HID_C = 6, HID_D = 7, HID_E = 8, HID_R = 21, HID_S = 22, HID_W = 26, HID_X = 27,
+       HID_ESC = 41, HID_SPACE = 44 };
+
+static BOOL g_physical_pad;
+
+/* ------------------------------------------------------------------ button */
+
+@interface RCButton : UIControl
+@property (nonatomic) int hid;       /* keyboard usage to press, or 0 */
+@property (nonatomic) int mouse;     /* 1 = left button, 2 = right, 0 = none */
+@property (nonatomic) BOOL lit;
+- (instancetype)initWithCaption:(NSString *)c diameter:(CGFloat)d;
+@end
+
+@implementation RCButton {
+    UILabel *_label;
+}
+- (instancetype)initWithCaption:(NSString *)c diameter:(CGFloat)d {
+    if ((self = [super initWithFrame:CGRectMake(0, 0, d, d)])) {
+        self.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.35];
+        self.layer.cornerRadius = d / 2;
+        self.layer.borderWidth = 1.5;
+        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.55].CGColor;
+        self.layer.masksToBounds = YES;
+        _label = [[UILabel alloc] initWithFrame:self.bounds];
+        _label.text = c;
+        _label.textAlignment = NSTextAlignmentCenter;
+        _label.textColor = [UIColor colorWithWhite:1 alpha:0.9];
+        _label.font = [UIFont systemFontOfSize:d * 0.26 weight:UIFontWeightSemibold];
+        _label.adjustsFontSizeToFitWidth = YES;
+        _label.userInteractionEnabled = NO;
+        [self addSubview:_label];
+        [self addTarget:self action:@selector(down) forControlEvents:UIControlEventTouchDown];
+        [self addTarget:self action:@selector(up) forControlEvents:UIControlEventTouchUpInside |
+                                                         UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    }
+    return self;
+}
+- (void)setLit:(BOOL)lit {
+    _lit = lit;
+    self.backgroundColor = lit ? [UIColor colorWithWhite:0.95 alpha:0.55] : [UIColor colorWithWhite:0.15 alpha:0.35];
+}
+- (void)down {
+    self.lit = YES;
+    if (self.hid) input_key_hid(self.hid, 1);
+    if (self.mouse) input_mouse_button(self.mouse - 1, 1);
+}
+- (void)up {
+    self.lit = NO;
+    if (self.hid) input_key_hid(self.hid, 0);
+    if (self.mouse) input_mouse_button(self.mouse - 1, 0);
+}
+@end
+
+/* ------------------------------------------------------------------ stick */
+
+/* Left thumb stick: eight-way WASD, so the game sees key presses exactly as a keyboard would. */
+@interface RCStickView : UIView
+- (void)release_all;
+@end
+
+@implementation RCStickView {
+    CGFloat _radius;
+    UILabel *_knobView;
+    int _sent;   /* bit 0 up, 1 down, 2 left, 3 right */
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.userInteractionEnabled = YES;
+        self.multipleTouchEnabled = NO;
+        _radius = f.size.width * 0.5 - 6;
+        self.layer.cornerRadius = f.size.width / 2;
+        self.layer.borderWidth = 1.5;
+        self.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.35].CGColor;
+        self.backgroundColor = [UIColor colorWithWhite:0.15 alpha:0.22];
+        CGFloat k = _radius * 0.62;
+        _knobView = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, k, k)];
+        _knobView.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        _knobView.layer.cornerRadius = k / 2;
+        _knobView.userInteractionEnabled = NO;
+        [self addSubview:_knobView];
+        [self moveKnob:CGPointMake(CGRectGetMidX(f), CGRectGetMidY(f))];
+    }
+    return self;
+}
+- (void)moveKnob:(CGPoint)p {
+    CGPoint c = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CGFloat dx = p.x - c.x, dy = p.y - c.y;
+    CGFloat len = sqrt(dx * dx + dy * dy);
+    if (len > _radius) { dx = dx / len * _radius; dy = dy / len * _radius; }
+    _knobView.center = CGPointMake(c.x + dx, c.y + dy);
+}
+- (void)report:(CGPoint)p {
+    CGPoint c = CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds));
+    CGFloat dx = (p.x - c.x) / _radius, dy = (p.y - c.y) / _radius;
+    const CGFloat dead = 0.34f;
+    int now = 0;
+    if (dy < -dead) now |= 1;
+    if (dy > dead) now |= 2;
+    if (dx < -dead) now |= 4;
+    if (dx > dead) now |= 8;
+    int changed = now ^ _sent;
+    if (changed & 1) input_key_hid(HID_W, (now & 1) != 0);
+    if (changed & 2) input_key_hid(HID_S, (now & 2) != 0);
+    if (changed & 4) input_key_hid(HID_A, (now & 4) != 0);
+    if (changed & 8) input_key_hid(HID_D, (now & 8) != 0);
+    _sent = now;
+}
+- (void)release_all {
+    if (_sent & 1) input_key_hid(HID_W, 0);
+    if (_sent & 2) input_key_hid(HID_S, 0);
+    if (_sent & 4) input_key_hid(HID_A, 0);
+    if (_sent & 8) input_key_hid(HID_D, 0);
+    _sent = 0;
+    [self moveKnob:CGPointMake(CGRectGetMidX(self.bounds), CGRectGetMidY(self.bounds))];
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
+    CGPoint p = [[touches anyObject] locationInView:self];
+    [self moveKnob:p];
+    [self report:p];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e {
+    CGPoint p = [[touches anyObject] locationInView:self];
+    [self moveKnob:p];
+    [self report:p];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e { [self release_all]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)e { [self release_all]; }
+@end
+
+/* ------------------------------------------------------------------ look / tap area */
+
+/* Right side of the picture: a drag is mouse motion (camera in play, cursor in menus); a tap is a click,
+ * or in a menu a nudge of the cursor onto the tapped item followed by a click. */
+@interface RCLookView : UIView
+@end
+
+@implementation RCLookView {
+    CGPoint _last;
+    BOOL _moved;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.backgroundColor = [UIColor clearColor];
+        self.userInteractionEnabled = YES;
+    }
+    return self;
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    _last = [[t anyObject] locationInView:self];
+    _moved = NO;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    CGPoint p = [[t anyObject] locationInView:self];
+    CGFloat dx = p.x - _last.x, dy = p.y - _last.y;
+    if (fabs(dx) + fabs(dy) > 3) _moved = YES;
+    _last = p;
+    /* a fixed gain: the game's own mouse speed setting scales it from here */
+    dinput_mouse_move((int)lround(dx * 1.4), (int)lround(dy * 1.4));
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (_moved) return;
+    CGPoint p = [[t anyObject] locationInView:self];
+    if (gamephase_current() == 1) {
+        CGRect b = self.bounds;
+        gamephase_menu_tap((float)(p.x / b.size.width), (float)(p.y / b.size.height));
+    } else {
+        input_mouse_button(0, 1);
+        input_mouse_button(0, 0);
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { }
+@end
+
+/* ------------------------------------------------------------------ overlay */
+
+@interface RCOverlayView : UIView
+@end
+
+@implementation RCOverlayView {
+    RCLookView *_look;
+    RCStickView *_stick;
+    NSArray<RCButton *> *_buttons;
+    RCButton *_skip;
+}
+- (instancetype)initWithFrame:(CGRect)f {
+    if ((self = [super initWithFrame:f])) {
+        self.backgroundColor = [UIColor clearColor];
+        _look = [[RCLookView alloc] initWithFrame:f];
+        [self addSubview:_look];
+
+        NSArray *defs = @[ @[ @"Jump", @(HID_SPACE), @0 ], @[ @"Attack", @0, @1 ], @[ @"Block", @0, @2 ],
+                           @[ @"Kill", @(HID_E), @0 ], @[ @"Rewind", @(HID_R), @0 ], @[ @"Cam", @(HID_X), @0 ],
+                           @[ @"Pause", @(HID_ESC), @0 ] ];
+        NSMutableArray *bs = [NSMutableArray array];
+        for (NSArray *def in defs) {
+            RCButton *b = [[RCButton alloc] initWithCaption:def[0] diameter:78];
+            b.hid = [def[1] intValue];
+            b.mouse = [def[2] intValue];
+            [bs addObject:b];
+            [self addSubview:b];
+        }
+        _buttons = bs;
+
+        _skip = [[RCButton alloc] initWithCaption:@"Skip" diameter:52];
+        _skip.hid = HID_ESC;
+        [self addSubview:_skip];
+
+        _stick = [[RCStickView alloc] initWithFrame:CGRectMake(0, 0, 210, 210)];
+        [self addSubview:_stick];
+        [self layoutSubviews];
+    }
+    return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.bounds;
+    CGFloat w = b.size.width, h = b.size.height;
+    _look.frame = b;
+    _stick.frame = CGRectMake(28, h - 238, 210, 210);
+    CGFloat d = 78, rr = 128;
+    CGPoint c = CGPointMake(w - 250, h - 120);
+    const double angles[7] = { -0.25, -0.85, -1.45, -2.05, -2.65, -3.25, -3.85 };
+    for (NSUInteger i = 0; i < _buttons.count; i++) {
+        double a = angles[i];
+        _buttons[i].frame = CGRectMake(c.x + cos(a) * rr - d / 2, c.y + sin(a) * rr - d / 2, d, d);
+    }
+    _skip.frame = CGRectMake(w - 76, 24, 52, 52);
+}
+@end
+
+static RCOverlayView *g_overlay;
+
+void ios_touch_install(UIView *parent) {
+    g_overlay = [[RCOverlayView alloc] initWithFrame:parent.bounds];
+    g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [parent addSubview:g_overlay];
+    if (g_physical_pad) g_overlay.hidden = YES;
+}
+
+void ios_touch_set_physical(int connected) {
+    g_physical_pad = connected != 0;
+    if (g_overlay) g_overlay.hidden = g_physical_pad;
+}

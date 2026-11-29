@@ -1,0 +1,11 @@
+#ifndef RC_IOS_H
+#define RC_IOS_H
+#import <UIKit/UIKit.h>
+
+void ios_window_setup(void);            /* window_ios.m: creates the window, the CAMetalLayer and the overlay */
+const char *ios_game_dir(void);         /* <Documents>/game, created on first run */
+void ios_controllers_start(void);       /* window_ios.m: MFi pads -> input_gamepad() */
+void ios_touch_install(UIView *parent); /* touch_ios.m */
+void ios_touch_set_physical(int connected);
+
+#endif
