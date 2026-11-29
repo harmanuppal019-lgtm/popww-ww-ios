@@ -13,6 +13,11 @@ on:
       - ".github/workflows/ios.yml"
   workflow_dispatch:
 
+# a new push supersedes the build in flight: cancelling it stops us paying twice for the same commit
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-26

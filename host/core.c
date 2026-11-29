@@ -226,6 +226,23 @@ static void video_size(uint32_t *w, uint32_t *h) {
         fprintf(stderr, "[video] game resolution %ux%u (screen %dx%d)\n", sw, sh, W, H);
     }
     unsigned a = sw, b = sh;
+#elif defined(RC_IOS)
+    /* Same idea as Android: fill the screen's shape, 540 lines by default (RC_RENDER_HEIGHT overrides).
+       The 12 mini is 2340x1080, so this picks 1170x540 -- a quarter of the pixels, which is what makes
+       a steady 30 fps realistic on a phone GPU. */
+    static unsigned sw, sh;
+    if (!sw) {
+        extern int g_window_w, g_window_h;
+        const char *e = getenv("RC_RENDER_HEIGHT");
+        sh = e && atoi(e) >= 240 && atoi(e) <= 2160 ? (unsigned)atoi(e) & ~1u : 540;
+        int W = g_window_w > 0 ? g_window_w : 1170, H = g_window_h > 0 ? g_window_h : 540;
+        sw = (unsigned)(((long long)sh * W / H + 1) & ~1LL);
+        if (sw < sh * 4 / 3) sw = sh * 4 / 3;       /* 4:3 at the narrowest */
+        if (sw > sh * 12 / 5) sw = sh * 12 / 5;     /* 2.4:1 at the widest */
+        sw &= ~1u;
+        fprintf(stderr, "[video] game resolution %ux%u (screen %dx%d)\n", sw, sh, W, H);
+    }
+    unsigned a = sw, b = sh;
 #else
     unsigned a = 1920, b = 1080;
 #endif
