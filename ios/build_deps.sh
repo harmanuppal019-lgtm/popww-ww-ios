@@ -24,8 +24,10 @@ mkdir -p "$SRC" "$OUT/wgpu/lib" "$OUT/wgpu/include" "$OUT/ffmpeg/lib"
 # ---------------------------------------------------------------- wgpu-native
 if [ ! -f "$OUT/wgpu/lib/libwgpu_native.a" ]; then
     echo "== wgpu-native (aarch64-apple-ios)"
-    rustup target add aarch64-apple-ios
     [ -d "$SRC/wgpu-native" ] || git clone --depth 1 --recursive https://github.com/gfx-rs/wgpu-native "$SRC/wgpu-native"
+    # the repo pins its Rust channel in rust-toolchain.toml, so the iOS std must be installed for
+    # that channel -- run rustup from inside the checkout, not before cloning it
+    ( cd "$SRC/wgpu-native" && rustup target add aarch64-apple-ios )
     ( cd "$SRC/wgpu-native" && \
       IPHONEOS_DEPLOYMENT_TARGET=$MIN_IOS make lib-native-release TARGET=aarch64-apple-ios )
     cp "$SRC/wgpu-native/target/aarch64-apple-ios/release/libwgpu_native.a" "$OUT/wgpu/lib/"
