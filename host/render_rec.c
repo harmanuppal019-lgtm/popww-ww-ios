@@ -983,9 +983,15 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
             if (py > y1) y1 = py;
             ok = 1;
         }
+        const float bw = x1 - x0, bh = y1 - y0;
+        const float area = bw * bh / (vw * vh);
+        /* XYZRHW is screen-space UI by construction: allow wide, thin bars (boss health) but not a
+           full-screen fade. Shader draws keep the stricter widget limit, since 3D effects can also be
+           co-planar with the camera. */
+        const int size_ok = hud_fvf ? (bw <= vw * 0.98f && bh <= vh * 0.98f && area <= 0.5f)
+                                    : (bw <= vw * hud_maxsize && bh <= vh * hud_maxsize);
         const int sane = (!hud_w1 || w1 || hud_fvf) &&
-                         x0 >= -4.f && y0 >= -4.f && x1 <= vw + 4.f && y1 <= vh + 4.f &&
-                         x1 - x0 <= vw * hud_maxsize && y1 - y0 <= vh * hud_maxsize;
+                         x0 >= -4.f && y0 >= -4.f && x1 <= vw + 4.f && y1 <= vh + 4.f && size_ok;
         if (ok && sane && x1 - x0 > 0.5f && y1 - y0 > 0.5f) {
             const HudBlock *ab = NULL;
             if (hud_group) {
@@ -1037,6 +1043,12 @@ static void rec_draw_impl(Device *d, uint32_t prim, uint32_t prim_count, uint32_
                 ax = tax * vw; ay = tay * vh;
             }
             float s = fminf(hud_scale100 / 100.f, hud_smax);
+            {   /* a wide bar gets only the growth that still fits on the picture */
+                const float blockw = ab->x1 - ab->x0, blockh = ab->y1 - ab->y0;
+                if (blockw > 1.f) s = fminf(s, vw * 0.98f / blockw);
+                if (blockh > 1.f) s = fminf(s, vh * 0.98f / blockh);
+                if (s < 1.f) s = 1.f;
+            }
             if (s > 1.f) {
                 hud_s = s;
                 hud_cx = (ax - (float)st->viewport.x) / vw * 2.f - 1.f;
