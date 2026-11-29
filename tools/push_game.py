@@ -17,6 +17,7 @@ from pathlib import Path
 
 from pymobiledevice3.lockdown import create_using_usbmux
 from pymobiledevice3.services.house_arrest import HouseArrestService
+from pymobiledevice3.services.installation_proxy import InstallationProxyService
 
 # not needed to play: wallpapers, the uninstaller, the widescreen launcher, old profiles
 SKIP_TOP = {
@@ -40,9 +41,9 @@ def wanted(p: Path, skip_video: bool) -> bool:
 
 
 async def push(game: Path, bundle: str, remote: str, skip_video: bool, exe: Path) -> int:
-    lockdown = create_using_usbmux()
+    lockdown = await create_using_usbmux()
     # documents_only: the service is rooted at Documents, so remote paths are relative to it
-    async with await HouseArrestService.create(lockdown, bundle, documents_only=True) as afc:
+    async with await HouseArrestService.create(lockdown, bundle, documents_only=False) as afc:
         await afc.makedirs(remote)
         items = [p for p in sorted(game.iterdir()) if wanted(p, skip_video)]
         total = 0
@@ -59,18 +60,37 @@ async def push(game: Path, bundle: str, remote: str, skip_video: bool, exe: Path
     return total
 
 
+async def resolve_bundle(want: str) -> str:
+    """Sideloadly signs with the team id appended (com.popww.ios.HNTP6G55JF): find the real id."""
+    lockdown = await create_using_usbmux()
+    async with InstallationProxyService(lockdown=lockdown) as proxy:
+        apps = await proxy.get_apps(application_type="User")
+    if want in apps:
+        return want
+    matches = sorted(a for a in apps if a.startswith(want + "."))
+    return matches[0] if matches else want
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("game", type=Path, help="the PC game folder")
+    ap.add_argument("--exe", type=Path, help="the exe to install as POP2.EXE (default: <game>/pop2.exe; "
+                                              "pass the UPX-unpacked one if the folder ships a packed exe)")
     ap.add_argument("--bundle", default="com.popww.ios")
-    ap.add_argument("--remote", default="/game")
+    ap.add_argument("--remote", default="/Documents/game")
     ap.add_argument("--skip-video", action="store_true", help="skip Video/ (2 GB of cutscenes)")
     a = ap.parse_args()
 
     if not (a.game / "pop2.exe").exists():
         print(f"error: {a.game} does not look like the game folder (no pop2.exe)", file=sys.stderr)
         return 2
-    asyncio.run(push(a.game, a.bundle, a.remote, a.skip_video))
+    exe = a.exe or (a.game / "pop2.exe")
+    if not exe.exists():
+        print(f"error: no such exe: {exe}", file=sys.stderr)
+        return 2
+    bundle = asyncio.run(resolve_bundle(a.bundle))
+    print(f"[push] bundle: {bundle}")
+    asyncio.run(push(a.game, bundle, a.remote, a.skip_video, exe))
     return 0
 
 

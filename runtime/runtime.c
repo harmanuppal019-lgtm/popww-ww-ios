@@ -412,10 +412,13 @@ int load_image(const char *path, LoadedImage *out) {
             W32(image_base + iat + 4 * k, bind_import(name));
         }
     }
+    /* Read SizeOfImage *before* freeing: opt points into file, and iOS's malloc unmaps large blocks on
+       free (Android's does not), so the read has to happen while the buffer is still alive. */
+    uint32_t image_size = rd32(opt + 56);   /* SizeOfImage */
     free(file);
     out->image_base = image_base;
     g_image_lo = image_base;
-    g_image_hi = image_base + rd32(opt + 56);   /* SizeOfImage */
+    g_image_hi = image_base + image_size;
     out->entry = image_base + entry;
     out->num_imports = g_nimports;
     return 0;
