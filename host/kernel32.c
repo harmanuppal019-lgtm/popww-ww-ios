@@ -13,6 +13,8 @@
 
 #define W(name) static void w_##name(CPU *c)
 
+void host_call_dump(void);   /* runtime.c: the last host imports this thread called */
+
 const char *guest_cwd(void);
 void guest_set_cwd(const char *p);
 static void set_error(uint32_t e) { if (t_self) t_self->last_error = e; }
@@ -153,26 +155,49 @@ W(GetCurrentThreadId) { RET(0, t_self ? t_self->id : 0x100); }
 W(GetLastError) { RET(0, t_self ? t_self->last_error : 0); }
 W(SetLastError) { set_error(ARG(0)); RET(1, 0); }
 
-W(ExitProcess) {
-    fprintf(stderr, "[kernel32] ExitProcess(%d) from thread %u, stack:", (int)ARG(0), t_self ? t_self->id : 0);
-    for (int k = 0, n = 0; k < 4096 && n < 32; k++) {
-        uint32_t v = R32(c->esp + 4 * k);
-        if (v >= 0x401000 && v < 0x7a0000) { fprintf(stderr, " %08x", v); n++; }
+static void dump_guest_exit(CPU *c, int code, const char *how) {
+    fprintf(stderr, "[kernel32] %s(%d) thread %u esp %08x ebp %08x eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x\n",
+            how, code, t_self ? t_self->id : 0, c->esp, c->ebp, c->eax, c->ebx, c->ecx, c->edx, c->esi, c->edi);
+    /* The translated code keeps the guest stack: [ebp] is the caller's frame, [ebp+4] the return address. */
+    fprintf(stderr, "[kernel32] frames:");
+    uint32_t fp = c->ebp;
+    for (int k = 0; k < 40; k++) {
+        if (fp < 0x10000u || fp > 0xffe00000u) break;
+        uint32_t ret = R32(fp + 4), prev = R32(fp);
+        fprintf(stderr, " %08x", ret);
+        if (prev <= fp || prev - fp > 0x400000u || prev > 0xffe00000u) break;
+        fp = prev;
     }
+    fprintf(stderr, "\n[kernel32] stack:");
+    for (int k = 0; k < 40; k++) fprintf(stderr, " %08x", R32(c->esp + 4 * k));
     fprintf(stderr, "\n");
     /* strings still on the stack (the fatal error's message and arguments) */
-    for (int k = 0, n = 0; k < 1024 && n < 12; k++) {
+    int nstr = 0;
+    for (int k = 0; k < 2048 && nstr < 24; k++) {
         uint32_t v = R32(c->esp + 4 * k);
-        if (v < 0x401000 || v >= GUEST_VALLOC_HI) continue;
+        if (v < 0x10000u || v >= 0xffe00000u) continue;
         const uint8_t *p = HP(v);
         int len = 0;
-        while (len < 120 && p[len] >= 0x20 && p[len] < 0x7f) len++;
-        if (len >= 6 && (p[len] == 0 || p[len] == '\n')) { fprintf(stderr, "    \"%.*s\"\n", len, (const char *)p); n++; }
+        while (len < 160 && p[len] >= 0x20 && p[len] < 0x7f) len++;
+        if (len >= 4 && (p[len] == 0 || p[len] == '\n')) { fprintf(stderr, "    \"%.*s\"\n", len, (const char *)p); nstr++; continue; }
+        /* a wide string: printable ASCII with a zero high byte */
+        len = 0;
+        while (len < 120 && p[2 * len] >= 0x20 && p[2 * len] < 0x7f && p[2 * len + 1] == 0) len++;
+        if (len >= 4 && p[2 * len] == 0 && p[2 * len + 1] == 0) {
+            fprintf(stderr, "    L\"");
+            for (int i = 0; i < len; i++) fputc(p[2 * i], stderr);
+            fprintf(stderr, "\"\n");
+            nstr++;
+        }
     }
+    host_call_dump();
+}
+W(ExitProcess) {
+    dump_guest_exit(c, (int)ARG(0), "ExitProcess");
     exit((int)ARG(0));
 }
 W(TerminateProcess) {
-    fprintf(stderr, "[kernel32] TerminateProcess(%d)\n", (int)ARG(1));
+    dump_guest_exit(c, (int)ARG(1), "TerminateProcess");
     exit((int)ARG(1));
 }
 W(FatalAppExitA) {
@@ -980,18 +1005,6 @@ W(ReadFile) {
     double t_rd = host_seconds();
     while (got < want && (n = read(x->fd, HP(ARG(1) + got), want - got)) > 0) got += (uint32_t)n;
     g_hx[0] += host_seconds() - t_rd; g_hxb[0] += got;
-    if (got && strstr(x->path, "DefaultProfile.DAT")) {   /* the global video settings: width at file offset 40, height at 44 (800x600 as shipped) */
-        const char *res = getenv("RC_RESOLUTION");   /* WxH; default 1920x1080 */
-        unsigned w = 1920, h = 1080;
-        if (res && sscanf(res, "%ux%u", &w, &h) != 2) { w = 800; h = 600; }
-        uint32_t vals[2] = { w, h };
-        off_t pos = lseek(x->fd, 0, SEEK_CUR) - (off_t)got;
-        for (int f = 0; f < 2; f++)
-            for (int k = 0; k < 4; k++) {
-                off_t at = 40 + 4 * f + k;
-                if (at >= pos && at < pos + (off_t)got) ((uint8_t *)HP(ARG(1)))[at - pos] = (uint8_t)(vals[f] >> (8 * k));
-            }
-    }
     if (ARG(3)) W32(ARG(3), got);
     static unsigned reads;
     if (g_log && (reads < 40 || env_flag("RC_LOG_READS") || reads % 2000 == 0))

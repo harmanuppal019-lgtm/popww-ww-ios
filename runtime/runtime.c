@@ -47,6 +47,27 @@ __thread uint32_t g_import_target;  /* which host slot the current import call c
 
 static uint32_t g_trace_call = 1;   /* RC_TRACE_CALL=addr: log indirect calls to that function */
 
+/* The last host imports this thread called, so a fatal exit can show what led to it. Cheap: one record per
+   import call, and imports are already a host round trip. Dumped by ExitProcess (host/kernel32.c). */
+typedef struct { const char *name; uint32_t ret, a0, a1, a2, a3; } HostCall;
+static __thread HostCall t_calls[64];
+static __thread unsigned t_calls_n;
+static void record_host_call(const char *name, CPU *c) {
+    HostCall *e = &t_calls[t_calls_n++ & 63];
+    e->name = name;
+    e->ret = R32(c->esp); e->a0 = R32(c->esp + 4); e->a1 = R32(c->esp + 8);
+    e->a2 = R32(c->esp + 12); e->a3 = R32(c->esp + 16);
+}
+void host_call_dump(void) {
+    unsigned n = t_calls_n < 64 ? t_calls_n : 64, start = (t_calls_n - n) & 63;
+    fprintf(stderr, "[kernel32] last host calls (oldest first):\n");
+    for (unsigned i = 0; i < n; i++) {
+        const HostCall *e = &t_calls[(start + i) & 63];
+        fprintf(stderr, "    %-44s from %08x  args %08x %08x %08x %08x\n", e->name ? e->name : "?",
+                e->ret, e->a0, e->a1, e->a2, e->a3);
+    }
+}
+
 /* RC_STALL_DUMP=1: every 5 s print, per guest thread, the last host import it called and how many it has made */
 typedef struct { uint32_t last, n, a0, a1, ret; } ThreadTrace;
 static __thread ThreadTrace t_trace;
@@ -107,6 +128,7 @@ void call_indirect(CPU *c, uint32_t target) {
     }
     if (target >= IMPORT_BASE) {
         const char *name = import_name(target);
+        record_host_call(name, c);
         if (g_log_imports < 0) g_log_imports = getenv("RC_LOG_IMPORTS") != NULL;
         if (g_log_imports && name)
             fprintf(stderr, "[import] t%04x %-40s from %08x  args %08x %08x %08x %08x\n", (unsigned)(((unsigned long)pthread_self() >> 12) & 0xffff), name, R32(c->esp),

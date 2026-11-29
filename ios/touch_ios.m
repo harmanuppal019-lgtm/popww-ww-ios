@@ -10,6 +10,7 @@
  */
 #import "ios.h"
 #include <math.h>
+#include <stdio.h>
 #include <unistd.h>
 
 void input_key_hid(int usage, int down);
@@ -315,11 +316,43 @@ static void type_text(NSString *text) {
 
 static RCOverlayView *g_overlay;
 
+/* A remote-tap harness for testing without touching the phone: Documents/tap.txt holds taps as
+ * "x,y[,delay_ms]" per line, normalized to the window. Rewriting the file plays the sequence; this lets a
+ * host test script drive the game's menus over USB (the same path a screen tap takes). */
+static NSString *g_last_taps;
+static NSString *tap_documents_dir(void) {
+    NSString *game = [NSString stringWithUTF8String:ios_game_dir()];
+    return game ? [game stringByDeletingLastPathComponent] : nil;
+}
+static void tap_check_file(void) {
+    NSString *p = [tap_documents_dir() stringByAppendingPathComponent:@"tap.txt"];
+    if (!p) return;
+    NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL];
+    if (!s || [s isEqualToString:g_last_taps]) return;
+    g_last_taps = [s copy];
+    int index = 0;
+    for (NSString *line in [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
+        NSString *t = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (!t.length || [t hasPrefix:@"#"]) continue;
+        float x = 0, y = 0;
+        int delay = 0;
+        int got = sscanf(t.UTF8String, "%f,%f,%d", &x, &y, &delay);
+        if (got < 2) continue;
+        if (got < 3) delay = index * 900;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+            fprintf(stderr, "[tap] %.3f %.3f (menu %d)\n", x, y, gamephase_current());
+            gamephase_menu_tap(x, y);
+        });
+        index++;
+    }
+}
+
 void ios_touch_install(UIView *parent) {
     g_overlay = [[RCOverlayView alloc] initWithFrame:parent.bounds];
     g_overlay.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     [parent addSubview:g_overlay];
     if (g_physical_pad) g_overlay.hidden = YES;
+    [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *timer) { tap_check_file(); }];
 }
 
 void ios_touch_set_physical(int connected) {
