@@ -37,9 +37,15 @@ static void seek_step(void) {
     if (g_seek == 2) { input_mouse_button(0, 0); g_seek = 0; return; }
     if (g_seek != 1) return;
     g_seek_frames++;
-    if (!ui_menu() || g_cursor_frames > 30 || g_seek_frames > 90) { g_seek = 0; return; }   /* left the menu, or gave up (~1.5 s) */
+    if (!ui_menu() || g_seek_frames > 150) { g_seek = 0; return; }   /* left the menu, or gave up (~5 s) */
+    /* The game hides the cursor after a click or a few idle seconds, and until it is drawn again we do not
+       know where it is. A tiny motion wakes it; then the loop can steer from its real position. */
+    if (g_cursor_frames > 30) {
+        if (g_seek_frames % 10 == 1) input_mouse_move(1, 1);
+        return;
+    }
     float ex = g_tx - g_cx, ey = g_ty - g_cy;
-    if (ex * ex + ey * ey < 5.f * 5.f || g_seek_frames > 75) {   /* there (or close enough): click */
+    if (ex * ex + ey * ey < 5.f * 5.f || g_seek_frames > 135) {   /* there (or close enough): click */
         input_mouse_button(0, 1);
         g_seek = 2;
         return;
@@ -50,18 +56,23 @@ static void seek_step(void) {
         g_last_cx = g_cx; g_last_cy = g_cy;
         if (!still ? --g_settle > 0 : --g_settle > 4) return;
     }
-    /* pixels per mouse count depend on the render size and the game's mouse speed (about 1 at 540p, more above), so
-       a fixed gain overshot and swung back and forth at 720p: measure it from the last move and aim at 0.8 of the way */
-    static float ratio = 1.f;
+    /* pixels per mouse count depend on the render size and the game's mouse speed (about 1 at 540p, more above),
+       so a fixed gain overshot and swung back and forth at 720p: measure it from the last move and aim at 0.8 of
+       the way. At 2436x1125 the axes scale differently (the menus normalise x and y by different factors), so
+       keep one ratio per axis instead of a single distance ratio -- a single ratio let x converge while y stalled
+       above the target. */
+    static float ratio_x = 1.f, ratio_y = 1.f;
     static int sent_x, sent_y;
     static float from_x, from_y;
-    if (g_seek_frames > 1 && (abs(sent_x) >= 4 || abs(sent_y) >= 4)) {
-        float moved = sqrtf((g_cx - from_x) * (g_cx - from_x) + (g_cy - from_y) * (g_cy - from_y));
-        float sent = sqrtf((float)(sent_x * sent_x + sent_y * sent_y));
-        float r = moved / sent;
-        if (r > 0.2f && r < 8.f) ratio = r;
+    if (g_seek_frames > 1 && abs(sent_x) >= 4) {
+        float r = (g_cx - from_x) / (float)sent_x;
+        if (r > 0.2f && r < 8.f) ratio_x = r;
     }
-    sent_x = (int)lroundf(ex * 0.8f / ratio); sent_y = (int)lroundf(ey * 0.8f / ratio);
+    if (g_seek_frames > 1 && abs(sent_y) >= 4) {
+        float r = (g_cy - from_y) / (float)sent_y;
+        if (r > 0.2f && r < 8.f) ratio_y = r;
+    }
+    sent_x = (int)lroundf(ex * 0.8f / ratio_x); sent_y = (int)lroundf(ey * 0.8f / ratio_y);
     from_x = g_cx; from_y = g_cy;
     input_mouse_move(sent_x, sent_y);
     g_settle = 8;

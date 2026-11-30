@@ -38,7 +38,9 @@ list(REMOVE_ITEM HOST_SRC
 set(IOS_SRC
     "${RC_REPO}/ios/app_ios.m"
     "${RC_REPO}/ios/window_ios.m"
-    "${RC_REPO}/ios/touch_ios.m")
+    "${RC_REPO}/ios/touch_ios.m"
+    "${RC_REPO}/ios/rc_profiles.m"
+    "${RC_REPO}/ios/rc_menu.m")
 
 add_executable(POPWW MACOSX_BUNDLE
     ${GEN_SRC} "${UPX_SRC}"

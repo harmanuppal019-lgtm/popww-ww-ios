@@ -18,11 +18,13 @@ void input_mouse_button(int b, int down);
 void dinput_mouse_move(int dx, int dy);
 void gamephase_menu_tap(float nx, float ny);
 int  gamephase_current(void);
+int  ios_menu_visible(void);
 void bink_skip(void);
 
 /* USB HID usages (= SDL scancodes), as in the Android overlay */
 enum { HID_A = 4, HID_C = 6, HID_D = 7, HID_E = 8, HID_R = 21, HID_S = 22, HID_W = 26, HID_X = 27,
-       HID_ESC = 41, HID_SPACE = 44 };
+       HID_ENTER = 40, HID_ESC = 41, HID_SPACE = 44, HID_RIGHT = 79, HID_LEFT = 80, HID_DOWN = 81,
+       HID_UP = 82 };
 
 static BOOL g_physical_pad;
 
@@ -57,6 +59,7 @@ static void type_text(NSString *text) {
 @interface RCButton : UIControl
 @property (nonatomic) int hid;       /* keyboard usage to press, or 0 */
 @property (nonatomic) int mouse;     /* 1 = left button, 2 = right, 0 = none */
+@property (nonatomic, copy) void (^tapAction)(void);   /* for host calls such as bink_skip() */
 @property (nonatomic) BOOL lit;
 - (instancetype)initWithCaption:(NSString *)c diameter:(CGFloat)d;
 @end
@@ -91,14 +94,23 @@ static void type_text(NSString *text) {
 }
 - (void)down {
     self.lit = YES;
+    NSUserDefaults *u = [NSUserDefaults standardUserDefaults];
+    if (![u objectForKey:@"RCHaptics"] || [u boolForKey:@"RCHaptics"]) {
+        UIImpactFeedbackGenerator *h = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [h impactOccurred];
+    }
     if (self.hid) input_key_hid(self.hid, 1);
     if (self.mouse) input_mouse_button(self.mouse - 1, 1);
+    if (self.tapAction) self.tapAction();
 }
 - (void)up {
+    BOOL was = self.lit;
     self.lit = NO;
+    if (!was) return;
     if (self.hid) input_key_hid(self.hid, 0);
     if (self.mouse) input_mouse_button(self.mouse - 1, 0);
 }
+- (void)releaseButton { [self up]; }
 @end
 
 /* ------------------------------------------------------------------ stick */
@@ -226,6 +238,7 @@ static void type_text(NSString *text) {
 /* ------------------------------------------------------------------ overlay */
 
 @interface RCOverlayView : UIView
+- (void)refreshPhase;
 @end
 
 @implementation RCOverlayView {
@@ -234,6 +247,9 @@ static void type_text(NSString *text) {
     NSArray<RCButton *> *_buttons;
     RCButton *_skip;
     UIButton *_type;
+    int _phase;
+    BOOL _menuShown;
+    BOOL _padShown;
 }
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
@@ -255,7 +271,7 @@ static void type_text(NSString *text) {
         _buttons = bs;
 
         _skip = [[RCButton alloc] initWithCaption:@"Skip" diameter:52];
-        _skip.hid = HID_ESC;
+        _skip.tapAction = ^{ bink_skip(); };
         [self addSubview:_skip];
 
         /* text entry: the game has no on-screen keyboard of its own */
@@ -272,9 +288,45 @@ static void type_text(NSString *text) {
 
         _stick = [[RCStickView alloc] initWithFrame:CGRectMake(0, 0, 210, 210)];
         [self addSubview:_stick];
+        _phase = -1;
         [self layoutSubviews];
+        [self refreshPhase];
     }
     return self;
+}
+
+/* Phases from host/gamephase.c: 0 play, 1 menu, 2 Bink movie. Controls belong to play alone;
+   during a movie only Skip remains; in the game's own menus there is nothing to show. The native
+   profile/save menu covers everything until it starts an action. */
+- (void)refreshPhase {
+    int phase = gamephase_current();
+    BOOL menu = ios_menu_visible() != 0;
+    BOOL pad = g_physical_pad;
+    BOOL wasPlay = _phase == 0;
+    BOOL phaseChanged = phase != _phase || menu != _menuShown || pad != _padShown;
+    _phase = phase;
+    _menuShown = menu;
+    _padShown = pad;
+    if (phaseChanged && (wasPlay || menu || pad)) [self releaseAll];
+
+    BOOL play = !menu && !pad && phase == 0;
+    BOOL movie = !menu && !pad && phase == 2;
+    BOOL look = !menu && !pad && (phase == 0 || phase == 1);
+
+    self.hidden = menu || pad;
+    _stick.hidden = !play;
+    for (RCButton *b in _buttons) b.hidden = !play;
+    _skip.hidden = !movie;
+    _type.hidden = !(look && phase == 1);
+    _look.hidden = !look;
+    _look.userInteractionEnabled = look;
+    if (!play) [_stick release_all];
+}
+
+- (void)releaseAll {
+    [_stick release_all];
+    for (RCButton *b in _buttons) [b releaseButton];
+    [_skip releaseButton];
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -334,11 +386,32 @@ static void tap_check_file(void) {
     for (NSString *line in [s componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]]) {
         NSString *t = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         if (!t.length || [t hasPrefix:@"#"]) continue;
+        int delay = index * 900;
+        if ([t hasPrefix:@"action="] || [t hasPrefix:@"menu="]) {
+            NSString *cmd = [t hasPrefix:@"action="] ? [t substringFromIndex:7] : [t substringFromIndex:5];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                fprintf(stderr, "[menu] remote %s -> %d\n", t.UTF8String, ios_menu_debug(cmd));
+            });
+            index++;
+            continue;
+        }
+        if ([t hasPrefix:@"key="]) {
+            int usage = (int)strtol(t.UTF8String + 4, NULL, 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                fprintf(stderr, "[tap] key %d (menu %d)\n", usage, gamephase_current());
+                input_key_hid(usage, 1);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)120 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                    input_key_hid(usage, 0);
+                });
+            });
+            index++;
+            continue;
+        }
         float x = 0, y = 0;
-        int delay = 0;
-        int got = sscanf(t.UTF8String, "%f,%f,%d", &x, &y, &delay);
+        int d = 0;
+        int got = sscanf(t.UTF8String, "%f,%f,%d", &x, &y, &d);
         if (got < 2) continue;
-        if (got < 3) delay = index * 900;
+        if (got >= 3) delay = d;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)delay * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             fprintf(stderr, "[tap] %.3f %.3f (menu %d)\n", x, y, gamephase_current());
             gamephase_menu_tap(x, y);
@@ -353,9 +426,12 @@ void ios_touch_install(UIView *parent) {
     [parent addSubview:g_overlay];
     if (g_physical_pad) g_overlay.hidden = YES;
     [NSTimer scheduledTimerWithTimeInterval:0.4 repeats:YES block:^(NSTimer *timer) { tap_check_file(); }];
+    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+        [g_overlay refreshPhase];
+    }];
 }
 
 void ios_touch_set_physical(int connected) {
     g_physical_pad = connected != 0;
-    if (g_overlay) g_overlay.hidden = g_physical_pad;
+    [g_overlay refreshPhase];
 }

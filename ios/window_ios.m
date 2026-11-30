@@ -80,6 +80,7 @@ void ios_window_setup(void) {
     fprintf(stderr, "window: %dx%d drawable (iOS)\n", g_window_w, g_window_h);
     [g_metal_view becomeFirstResponder];
     ios_touch_install(g_metal_view);
+    ios_menu_install(g_metal_view);   /* above the touch overlay */
 }
 
 /* The overlay needs a view controller to present the keyboard alert from. */

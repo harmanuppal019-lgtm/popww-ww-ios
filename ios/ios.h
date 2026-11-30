@@ -9,4 +9,12 @@ void ios_touch_install(UIView *parent); /* touch_ios.m */
 void ios_touch_set_physical(int connected);
 UIViewController *ios_root_vc(void);    /* window_ios.m */
 
+/* Native profile/save front-end (rc_menu.m). Installed above the touch overlay; while it is
+ * presented the gameplay overlay stays hidden. */
+void ios_menu_install(UIView *parent);
+void ios_menu_present(void);
+void ios_menu_dismiss(void);
+int  ios_menu_visible(void);
+int  ios_menu_debug(NSString *command);  /* tap.txt harness: action=..., menu=... */
+
 #endif
