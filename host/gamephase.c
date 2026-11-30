@@ -195,7 +195,13 @@ static int ui_menu(void) {
 }
 
 /* a menu page wins over a movie: Warrior Within draws some menus (map, game over) with movies behind them */
-int gamephase_current(void) { return ui_menu() ? 1 : bink_movie_open() ? 2 : 0; }
+int gamephase_current(void) {
+    /* The iOS overlay asks for the phase as soon as it is installed, which is before rc_main() has spawned the
+       game thread and runtime.c has mapped guest memory (g_mem is NULL until then). Reading guest memory here
+       crashed the app at launch. No game yet means no menu and no movie: phase 0. */
+    if (!g_mem) return 0;
+    return ui_menu() ? 1 : bink_movie_open() ? 2 : 0;
+}
 
 /* nx, ny: the tap within the window, 0..1 */
 void gamephase_menu_tap(float nx, float ny) {

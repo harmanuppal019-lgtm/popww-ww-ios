@@ -290,7 +290,14 @@ static void type_text(NSString *text) {
         [self addSubview:_stick];
         _phase = -1;
         [self layoutSubviews];
-        [self refreshPhase];
+        /* Stay empty until the phase timer has run once. The overlay is installed before the game starts, so a
+           refresh here would ask for a phase before the guest memory exists (and did crash the app on launch);
+           it would also flash play controls over the startup logos. */
+        _stick.hidden = YES;
+        for (RCButton *b in _buttons) b.hidden = YES;
+        _skip.hidden = YES;
+        _type.hidden = YES;
+        _look.hidden = YES;
     }
     return self;
 }
