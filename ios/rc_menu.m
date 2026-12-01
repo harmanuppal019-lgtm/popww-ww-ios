@@ -152,6 +152,7 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
 - (void)dismiss;
 - (BOOL)isPresented;
 - (BOOL)debugCommand:(NSString *)command;
+- (void)disableAutoPresent;
 @end
 
 @implementation RCMenuView {
@@ -317,6 +318,7 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
     self.hidden = YES;
 }
 - (BOOL)isPresented { return _presented && !self.hidden; }
+- (void)disableAutoPresent { _waitingForMenuPhase = NO; }
 
 - (void)checkGamePhase {
     int phase = gamephase_current();
@@ -918,7 +920,7 @@ void ios_menu_install(UIView *parent) {
        Otherwise the native menu will auto-present when the game reaches its profile menu (phase 1). */
     const char *native = getenv("RC_NATIVE_MENU");
     if (native && atoi(native) == 0) {
-        g_menu->_waitingForMenuPhase = NO;  /* disable auto-present */
+        [g_menu disableAutoPresent];  /* disable auto-present */
     }
 }
 
