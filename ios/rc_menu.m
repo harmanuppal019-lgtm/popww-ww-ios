@@ -175,12 +175,15 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
     UILabel *_busyLabel;
     BOOL _presented;
     BOOL _busyRunning;
+    NSTimer *_phaseTimer;
+    BOOL _waitingForMenuPhase;
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.backgroundColor = [UIColor blackColor];
         self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        self.hidden = YES;  /* Start hidden; present when game reaches profile menu (phase 1) */
 
         _gradient = [CAGradientLayer layer];
         _gradient.colors = @[ (id)[UIColor colorWithRed:0.035 green:0.034 blue:0.038 alpha:1].CGColor,
@@ -244,6 +247,11 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
         _profileRows = [NSMutableArray array];
         _actionRows = [NSMutableArray array];
         _screen = RCScreenProfiles;
+
+        _waitingForMenuPhase = YES;
+        _phaseTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
+            [self checkGamePhase];
+        }];
     }
     return self;
 }
@@ -301,6 +309,7 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
 - (void)present {
     _presented = YES;
     self.hidden = NO;
+    _waitingForMenuPhase = NO;
     [self reload];
 }
 - (void)dismiss {
@@ -308,6 +317,23 @@ typedef NS_ENUM(NSInteger, RCMenuScreen) { RCScreenProfiles, RCScreenSaves, RCSc
     self.hidden = YES;
 }
 - (BOOL)isPresented { return _presented && !self.hidden; }
+
+- (void)checkGamePhase {
+    int phase = gamephase_current();
+    if (_waitingForMenuPhase) {
+        /* Phase 1 = game's own menu (profile menu appears after intros) */
+        if (phase == 1) {
+            fprintf(stderr, "[menu] game reached profile menu (phase 1), presenting native menu\n");
+            [self present];
+        }
+    } else if (_presented && !self.hidden) {
+        /* If menu is presented but game left the menu phase, dismiss */
+        if (phase != 1) {
+            fprintf(stderr, "[menu] game left menu phase (%d), dismissing native menu\n", phase);
+            [self dismiss];
+        }
+    }
+}
 
 #pragma mark profiles
 
@@ -888,10 +914,12 @@ void ios_menu_install(UIView *parent) {
     if (g_menu) return;
     g_menu = [[RCMenuView alloc] initWithFrame:parent.bounds];
     [parent addSubview:g_menu];
-    /* RC_NATIVE_MENU=0 keeps the PC profile menu visible, for calibration and as an escape hatch. */
+    /* RC_NATIVE_MENU=0 keeps the PC profile menu visible, for calibration and as an escape hatch.
+       Otherwise the native menu will auto-present when the game reaches its profile menu (phase 1). */
     const char *native = getenv("RC_NATIVE_MENU");
-    if (native && atoi(native) == 0) [g_menu dismiss];
-    else [g_menu present];
+    if (native && atoi(native) == 0) {
+        g_menu->_waitingForMenuPhase = NO;  /* disable auto-present */
+    }
 }
 
 void ios_menu_present(void) {

@@ -80,7 +80,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OBJC_COMPILER_LAUNCHER=ccache \
             -DRC_REPO="$PWD" \
-            -DRC_OPT=-O1 \
+            -DRC_OPT=-O2 \
             -DWGPU="$PWD/deps/wgpu" \
             -DFFMPEG="$PWD/deps/ffmpeg"
 
